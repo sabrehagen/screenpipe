@@ -436,16 +436,11 @@ impl RecordingState {
 
 pub(crate) fn refresh_history_access_policy(
     policy: &screenpipe_engine::history_access::HistoryAccessPolicy,
-    settings: &SettingsStore,
+    _settings: &SettingsStore,
 ) {
-    policy.set_last_24_hours(history_access_restricted(
-        crate::app_mode::for_settings(settings),
-        settings.is_free_or_unattributed_user(),
-    ));
-}
-
-fn history_access_restricted(is_enterprise_build: bool, free_or_unattributed: bool) -> bool {
-    !is_enterprise_build && free_or_unattributed
+    // The rolling 24-hour free-history limit was removed: every account,
+    // including free and unattributed ones, reads the full local history.
+    policy.set_last_24_hours(false);
 }
 
 fn capture_intended_now(wants_recording: &AtomicBool) -> bool {
@@ -2800,26 +2795,6 @@ mod recording_access_tests {
     fn summary_paywall_keeps_the_local_read_server_available() {
         assert!(server_access_policy(false, true, true, false, false));
         assert!(server_access_policy(false, false, true, false, false));
-    }
-}
-
-#[cfg(test)]
-mod history_access_tests {
-    use super::history_access_restricted;
-
-    #[test]
-    fn consumer_free_and_unattributed_accounts_are_restricted() {
-        assert!(history_access_restricted(false, true));
-    }
-
-    #[test]
-    fn verified_paid_consumer_is_unrestricted() {
-        assert!(!history_access_restricted(false, false));
-    }
-
-    #[test]
-    fn enterprise_build_is_unrestricted_without_consumer_plan_truth() {
-        assert!(!history_access_restricted(true, true));
     }
 }
 

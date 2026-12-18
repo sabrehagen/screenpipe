@@ -613,17 +613,14 @@ describe("activity history helpers", () => {
     expect(range!.end.getTime() - range!.start.getTime()).toBe(86_400_000);
   });
 
-  it("limits free and unattributed activity ranges while preserving paid ranges", () => {
+  it("preserves requested activity ranges for every account now that the 24-hour limit is removed", () => {
     const now = new Date("2026-08-24T12:00:00.000Z");
     const requested = {
       start: new Date("2026-08-17T12:00:00.000Z"),
       end: new Date("2026-08-25T12:00:00.000Z"),
     };
 
-    expect(effectiveActivityRange(requested, null, now)).toEqual({
-      start: new Date("2026-08-23T12:00:00.000Z"),
-      end: now,
-    });
+    expect(effectiveActivityRange(requested, null, now)).toBe(requested);
     expect(
       effectiveActivityRange(requested, mocks.settings.user as any, now),
     ).toBe(requested);
@@ -661,7 +658,10 @@ describe("activity history helpers", () => {
         undefined,
         now,
       ),
-    ).toBeNull();
+    ).toEqual({
+      start: new Date("2026-08-17T12:00:00.000Z"),
+      end: new Date("2026-08-20T12:00:00.000Z"),
+    });
   });
 
   it("does not expand meeting evidence before the restricted access boundary", () => {
@@ -1719,7 +1719,7 @@ describe("ActivityLedger", () => {
     expect(screen.getByLabelText("AI preset")).toBeVisible();
   });
 
-  it("coerces a restricted persisted 7-day range to 24 hours", async () => {
+  it("preserves a persisted 7-day range now that the 24-hour limit is removed", async () => {
     const originalUser = mocks.settings.user;
     (mocks.settings as any).user = null;
     window.localStorage.setItem("screenpipe:activity-history:range", "7d");
@@ -1728,7 +1728,7 @@ describe("ActivityLedger", () => {
       render(<ActivityLedger />);
 
       const timeRange = await screen.findByRole("combobox", {
-        name: "Time range: Last 24 hours",
+        name: "Time range: Last 7 days",
       });
       fireEvent.click(timeRange);
 
@@ -1739,13 +1739,13 @@ describe("ActivityLedger", () => {
         screen.getByRole("option", { name: "Last 24 hours" }),
       ).toBeVisible();
       expect(
-        screen.queryByRole("option", { name: "Last 7 days" }),
-      ).toBeNull();
+        screen.getByRole("option", { name: "Last 7 days" }),
+      ).toBeVisible();
       expect(
-        screen.queryByRole("option", { name: "Custom range" }),
-      ).toBeNull();
+        screen.getByRole("option", { name: "Custom range" }),
+      ).toBeVisible();
       expect(window.localStorage.getItem("screenpipe:activity-history:range")).toBe(
-        "24h",
+        "7d",
       );
     } finally {
       mocks.settings.user = originalUser;

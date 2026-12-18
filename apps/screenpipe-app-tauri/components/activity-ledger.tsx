@@ -66,7 +66,6 @@ import {
 import { presentQuotaError } from "@/lib/chat/quota-errors";
 import { showChatWithPrefill } from "@/lib/chat-utils";
 import {
-  isFreeOrUnattributedUser,
   type AppUser,
 } from "@/lib/app-entitlement";
 import { useSettings } from "@/lib/hooks/use-settings";
@@ -310,15 +309,13 @@ export function rangeForPreset(
 
 export function effectiveActivityRange(
   range: TimeRange | null,
-  user: AppUser | null | undefined,
+  _user: AppUser | null | undefined,
   now: Date,
-  isEnterpriseBuild = false,
+  _isEnterpriseBuild = false,
 ): TimeRange | null {
-  return effectiveActivityRangeForAccess(
-    range,
-    !isEnterpriseBuild && isFreeOrUnattributedUser(user),
-    now,
-  );
+  // The rolling 24-hour free-history limit was removed: every account reads
+  // the full activity history range.
+  return effectiveActivityRangeForAccess(range, false, now);
 }
 
 function effectiveActivityRangeForAccess(
@@ -1460,10 +1457,10 @@ export function ActivityLedger({
     settings.activitiesEnabled === undefined && historyCoverage.length > 0;
   const activitiesEnabled =
     settings.activitiesEnabled ?? legacyActivitiesEnabled;
-  const activityUser = settings.user as AppUser | null | undefined;
   const activityHistoryRestricted =
-    !enterpriseBuild.isEnterprise &&
-    isFreeOrUnattributedUser(activityUser);
+    // The rolling 24-hour free-history limit was removed; every account
+    // reads the full activity history.
+    false;
   useEffect(() => {
     if (
       activityHistoryRestricted &&

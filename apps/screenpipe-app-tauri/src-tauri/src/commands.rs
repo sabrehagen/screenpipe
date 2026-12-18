@@ -1508,10 +1508,9 @@ pub async fn set_cloud_token(
     if let Some(settings) = settings.as_ref() {
         crate::recording::refresh_history_access_policy(&state.history_access, settings);
     } else {
-        // Missing/corrupt settings are unattributed on consumer builds.
-        state
-            .history_access
-            .set_last_24_hours(!crate::app_mode::is_managed(&app));
+        // The 24-hour history limit was removed; unattributed accounts read
+        // the full local history too.
+        state.history_access.set_last_24_hours(false);
     }
     let pipe_manager = {
         let server = state.server.lock().await;

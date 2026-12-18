@@ -554,13 +554,10 @@ fn restricted_history_in_range(
     PersistedActivityHistory { entries, coverage }
 }
 
-fn activity_history_is_restricted(app: &AppHandle) -> bool {
-    let settings = SettingsStore::get(app).ok().flatten().unwrap_or_default();
-    settings_restrict_activity_history(&settings, crate::app_mode::for_settings(&settings))
-}
-
-fn settings_restrict_activity_history(settings: &SettingsStore, is_enterprise_build: bool) -> bool {
-    !is_enterprise_build && settings.is_free_or_unattributed_user()
+fn activity_history_is_restricted() -> bool {
+    // The rolling 24-hour free-history limit was removed: every account reads
+    // the full local activity history.
+    false
 }
 
 pub(crate) fn provider_config(
@@ -1810,7 +1807,7 @@ pub async fn get_activity_history(
     end: String,
 ) -> Result<PersistedActivityHistory, String> {
     let (start, end) = requested_range(start, end)?;
-    let restricted = activity_history_is_restricted(&app);
+    let restricted = activity_history_is_restricted();
     let Some((start, end)) = activity_access_range(start, end, Utc::now(), restricted) else {
         return Ok(PersistedActivityHistory::default());
     };
@@ -1832,7 +1829,7 @@ pub async fn generate_activity_history(
     idempotency_key: String,
 ) -> Result<PersistedActivityHistory, String> {
     let (start, end) = requested_range(start, end)?;
-    let restricted = activity_history_is_restricted(&app);
+    let restricted = activity_history_is_restricted();
     let Some((start, end)) = activity_access_range(start, end, Utc::now(), restricted) else {
         return Ok(PersistedActivityHistory::default());
     };
@@ -2662,23 +2659,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_enterprise_build_bypasses_missing_consumer_plan_evidence() {
-        let mut enterprise = SettingsStore::default();
-        enterprise.user.enterprise_account = Some(json!({
-            "org_name": "Acme",
-            "role": "member",
-            "requires_enterprise_app": true
-        }));
-
-        assert!(settings_restrict_activity_history(&enterprise, false));
-        assert!(!settings_restrict_activity_history(
-            &SettingsStore::default(),
-            true,
-        ));
-        assert!(settings_restrict_activity_history(
-            &SettingsStore::default(),
-            false,
-        ));
+    fn the_24_hour_activity_history_limit_was_removed_for_every_account() {
+        assert!(!activity_history_is_restricted());
     }
 
     #[test]
