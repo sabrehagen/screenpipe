@@ -3,6 +3,14 @@ name: Release Linux Deb
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - '.claude/**'
+      - '.devcontainer/**'
+      - 'evals/**'
+      - 'infra/**'
+      - '.github/**'
   workflow_dispatch:
 
 concurrency:
