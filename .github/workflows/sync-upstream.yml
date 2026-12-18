@@ -1,0 +1,54 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Daily at 17:17 UTC (~04:17 AEDT / 03:17 AEST); off the :00 minute to avoid GitHub Actions queue spikes
+    - cron: '17 17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'sabrehagen/screenpipe'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync main with upstream
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          HAS_PAT: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          if [ "$HAS_PAT" != "true" ]; then
+            echo "::notice::UPSTREAM_SYNC_TOKEN is not set; falling back to GITHUB_TOKEN. Syncs that include upstream .github/workflows/ changes will fail, and synced commits will not trigger downstream push workflows (such as Release Linux Deb)."
+          fi
+
+          if ! response=$(gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+            -f branch=main 2>&1); then
+            echo "$response"
+            {
+              echo "### Sync Upstream Failed"
+              echo '```'
+              echo "$response"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "$response"
+          {
+            echo "### Sync Upstream Summary"
+            echo "- **Merge type:** $(jq -r '.merge_type // "unknown"' <<< "$response")"
+            echo "- **Base branch:** $(jq -r '.base_branch // "unknown"' <<< "$response")"
+            echo "- **Message:** $(jq -r '.message // "unknown"' <<< "$response")"
+          } >> "$GITHUB_STEP_SUMMARY"
