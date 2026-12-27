@@ -357,6 +357,35 @@ pub fn get_pulse_device_config(device: &AudioDevice) -> Result<AudioStreamConfig
     })
 }
 
+/// Target duration for each blocking PulseAudio `Simple::read` call.
+const PULSE_READ_INTERVAL_MS: usize = 50;
+
+/// Compute the byte length of one `PULSE_READ_INTERVAL_MS` capture read,
+/// aligned to whole multi-channel `f32` frames so `audio_to_mono` never
+/// receives a partial frame.
+fn pulse_read_bytes(sample_rate: u32, channels: u16) -> usize {
+    let frames_per_read = ((sample_rate as usize) * PULSE_READ_INTERVAL_MS / 1000).max(1);
+    frames_per_read * (channels as usize).max(1) * std::mem::size_of::<f32>()
+}
+
+/// Build PulseAudio record buffer attributes with `fragsize` matched to the
+/// read chunk size.
+///
+/// Leaving `buffer_attr` as `None` lets `pipewire-pulse` fall back to a
+/// 2-second default `fragsize` (`node.latency = 96000/48000`) and deliver
+/// 8192-frame (~170.7 ms) bursts while the capture thread reads 50 ms chunks.
+/// Setting `fragsize` to the read size keeps wakeups aligned with the 50 ms
+/// read cadence while preserving the server's default `maxlength` ring buffer.
+fn pulse_record_buffer_attr(bytes_per_read: usize) -> pulse::def::BufferAttr {
+    pulse::def::BufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: bytes_per_read.min(u32::MAX as usize) as u32,
+    }
+}
+
 /// Create a PulseAudio Simple recording connection.
 ///
 /// For output devices, records from `{sink_name}.monitor` which captures
@@ -365,6 +394,7 @@ fn create_pulse_record_stream(
     device: &AudioDevice,
     sample_rate: u32,
     channels: u8,
+    bytes_per_read: usize,
 ) -> Result<Simple> {
     let source_name = match device.device_type {
         DeviceType::Input => device.name.clone(),
@@ -385,6 +415,8 @@ fn create_pulse_record_stream(
         ));
     }
 
+    let buffer_attr = pulse_record_buffer_attr(bytes_per_read);
+
     let simple = Simple::new(
         None,                             // default server
         "screenpipe",                     // app name
@@ -393,7 +425,7 @@ fn create_pulse_record_stream(
         "audio-capture",                  // stream description
         &spec,                            // sample format
         None,                             // default channel map
-        None,                             // default buffering
+        Some(&buffer_attr),               // match fragsize to read chunk size
     )
     .map_err(|e| {
         anyhow!(
@@ -404,8 +436,8 @@ fn create_pulse_record_stream(
     })?;
 
     info!(
-        "PulseAudio recording stream created: source='{}', rate={}, channels={}",
-        source_name, sample_rate, channels
+        "PulseAudio recording stream created: source='{}', rate={}, channels={}, fragsize={}",
+        source_name, sample_rate, channels, buffer_attr.fragsize
     );
 
     Ok(simple)
@@ -426,13 +458,17 @@ pub fn spawn_pulse_capture_thread(
     let channels = config.channels();
 
     // Read ~50ms of audio per iteration (good balance between latency and overhead)
-    let frames_per_read = (sample_rate as usize * channels as usize) / 20; // 50ms
-    let bytes_per_read = frames_per_read * std::mem::size_of::<f32>();
+    let bytes_per_read = pulse_read_bytes(sample_rate, channels);
 
     let device_name = device.to_string();
 
     Ok(tokio::task::spawn_blocking(move || {
-        let simple = match create_pulse_record_stream(&device, sample_rate, channels as u8) {
+        let simple = match create_pulse_record_stream(
+            &device,
+            sample_rate,
+            channels as u8,
+            bytes_per_read,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 error!(
@@ -468,4 +504,36 @@ pub fn spawn_pulse_capture_thread(
 
         debug!("PulseAudio capture thread exiting for {}", device_name);
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_read_bytes_is_frame_aligned_for_common_rates() {
+        for (rate, channels, expected_bytes) in [
+            (48_000, 2, 19_200),
+            (44_100, 2, 17_640),
+            (22_050, 2, 8_816),
+            (16_000, 1, 3_200),
+            (8_000, 1, 1_600),
+        ] {
+            let bytes = pulse_read_bytes(rate, channels);
+            assert_eq!(bytes, expected_bytes, "rate={rate}, channels={channels}");
+            let frame_bytes = (channels as usize) * std::mem::size_of::<f32>();
+            assert_eq!(bytes % frame_bytes, 0, "must be whole multi-channel frames");
+        }
+    }
+
+    #[test]
+    fn pulse_record_buffer_attr_sets_fragsize_and_preserves_other_defaults() {
+        let bytes = pulse_read_bytes(48_000, 2);
+        let attr = pulse_record_buffer_attr(bytes);
+        assert_eq!(attr.fragsize, 19_200);
+        assert_eq!(attr.maxlength, u32::MAX);
+        assert_eq!(attr.tlength, u32::MAX);
+        assert_eq!(attr.prebuf, u32::MAX);
+        assert_eq!(attr.minreq, u32::MAX);
+    }
 }
