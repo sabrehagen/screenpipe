@@ -368,14 +368,15 @@ fn pulse_read_bytes(sample_rate: u32, channels: u16) -> usize {
     frames_per_read * (channels as usize).max(1) * std::mem::size_of::<f32>()
 }
 
-/// Build PulseAudio record buffer attributes with `fragsize` matched to the
-/// read chunk size.
+/// Build PulseAudio record buffer attributes requesting `fragsize` matched to
+/// the read chunk size.
 ///
 /// Leaving `buffer_attr` as `None` lets `pipewire-pulse` fall back to a
 /// 2-second default `fragsize` (`node.latency = 96000/48000`) and deliver
 /// 8192-frame (~170.7 ms) bursts while the capture thread reads 50 ms chunks.
-/// Setting `fragsize` to the read size keeps wakeups aligned with the 50 ms
-/// read cadence while preserving the server's default `maxlength` ring buffer.
+/// Requesting `fragsize` equal to the read size asks the server to align
+/// wakeups with the 50 ms read cadence (subject to server/PipeWire graph
+/// quantum) while preserving the server's default `maxlength` ring buffer.
 fn pulse_record_buffer_attr(bytes_per_read: usize) -> pulse::def::BufferAttr {
     pulse::def::BufferAttr {
         maxlength: u32::MAX,
@@ -436,22 +437,63 @@ fn create_pulse_record_stream(
     })?;
 
     info!(
-        "PulseAudio recording stream created: source='{}', rate={}, channels={}, fragsize={}",
+        "PulseAudio recording stream created: source='{}', rate={}, channels={}, requested_fragsize_bytes={}",
         source_name, sample_rate, channels, buffer_attr.fragsize
     );
 
     Ok(simple)
 }
 
+/// Run the blocking PCM read loop, converting each chunk to mono `f32` and
+/// broadcasting it until `is_disconnected` is signaled or `read_chunk` fails.
+///
+/// Send errors (zero active subscribers) are ignored so startup does not race
+/// with `AudioManager` attaching the recorder after `AudioStream::from_device`
+/// returns.
+fn run_pulse_capture_loop<F, E>(
+    mut read_chunk: F,
+    channels: u16,
+    bytes_per_read: usize,
+    tx: &broadcast::Sender<Vec<f32>>,
+    is_disconnected: &AtomicBool,
+    device_name: &str,
+) where
+    F: FnMut(&mut [u8]) -> std::result::Result<(), E>,
+    E: std::fmt::Debug,
+{
+    debug_assert!(bytes_per_read.is_multiple_of(std::mem::size_of::<f32>()));
+    let mut samples = vec![0.0_f32; bytes_per_read / std::mem::size_of::<f32>()];
+
+    while !is_disconnected.load(Ordering::Relaxed) {
+        match read_chunk(bytemuck::cast_slice_mut::<f32, u8>(&mut samples)) {
+            Ok(()) => {
+                let mono = audio_to_mono(&samples, channels);
+                // Ignore SendError when no subscriber is attached yet (or while
+                // a subscriber reconnects); teardown is signaled via `is_disconnected`.
+                let _ = tx.send(mono);
+            }
+            Err(e) => {
+                error!("PulseAudio read error for {}: {:?}", device_name, e);
+                is_disconnected.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+}
+
 /// Spawn a blocking capture thread that reads PCM data from PulseAudio and
 /// sends mono f32 samples via the broadcast channel.
 ///
-/// The thread checks `is_running` between reads and exits cleanly when signaled.
+/// `_is_running` is accepted for signature parity with the cpal path and is
+/// intentionally not checked here: `DeviceManager::start_device` initializes it
+/// to `false` and only flips it `true` after `AudioStream::from_device` returns,
+/// which races with worker startup (matching `process_tap/macos.rs`). Teardown
+/// is signaled via `is_disconnected` (set by `AudioStream::stop` and `Drop`).
 pub fn spawn_pulse_capture_thread(
     device: AudioDevice,
     config: AudioStreamConfig,
     tx: broadcast::Sender<Vec<f32>>,
-    is_running: Arc<AtomicBool>,
+    _is_running: Arc<AtomicBool>,
     is_disconnected: Arc<AtomicBool>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let sample_rate = config.sample_rate().0;
@@ -480,27 +522,14 @@ pub fn spawn_pulse_capture_thread(
             }
         };
 
-        let mut buf = vec![0u8; bytes_per_read];
-
-        while is_running.load(Ordering::Relaxed) && !is_disconnected.load(Ordering::Relaxed) {
-            match simple.read(&mut buf) {
-                Ok(()) => {
-                    // Safety: buf is aligned to f32 since we allocated it as Vec<u8>
-                    // and the size is a multiple of 4. Use bytemuck for safe casting.
-                    let samples: &[f32] = bytemuck::cast_slice(&buf);
-                    let mono = audio_to_mono(samples, channels);
-                    if tx.send(mono).is_err() {
-                        debug!("PulseAudio: all receivers dropped for {}", device_name);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    error!("PulseAudio read error for {}: {:?}", device_name, e);
-                    is_disconnected.store(true, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
+        run_pulse_capture_loop(
+            |buf| simple.read(buf),
+            channels,
+            bytes_per_read,
+            &tx,
+            &is_disconnected,
+            &device_name,
+        );
 
         debug!("PulseAudio capture thread exiting for {}", device_name);
     }))
@@ -535,5 +564,95 @@ mod tests {
         assert_eq!(attr.tlength, u32::MAX);
         assert_eq!(attr.prebuf, u32::MAX);
         assert_eq!(attr.minreq, u32::MAX);
+    }
+
+    #[test]
+    fn pulse_capture_loop_survives_startup_without_subscribers_until_late_subscribe() {
+        let (tx, _) = broadcast::channel::<Vec<f32>>(16);
+        let is_disconnected = AtomicBool::new(false);
+        let mut rx: Option<broadcast::Receiver<Vec<f32>>> = None;
+        let mut reads = 0_usize;
+
+        // 4 stereo f32 frames = 32 bytes per read.
+        run_pulse_capture_loop(
+            |buf| {
+                reads += 1;
+                let sample = reads as f32;
+                for slot in buf.chunks_exact_mut(4) {
+                    slot.copy_from_slice(&sample.to_ne_bytes());
+                }
+                if reads == 3 {
+                    rx = Some(tx.subscribe());
+                }
+                if reads == 5 {
+                    is_disconnected.store(true, Ordering::Relaxed);
+                }
+                Ok::<(), &'static str>(())
+            },
+            2,
+            32,
+            &tx,
+            &is_disconnected,
+            "test-source",
+        );
+
+        assert_eq!(reads, 5);
+        let mut rx = rx.expect("late subscriber should be attached");
+        assert_eq!(rx.try_recv().unwrap(), vec![3.0_f32; 4]);
+        assert_eq!(rx.try_recv().unwrap(), vec![4.0_f32; 4]);
+        assert_eq!(rx.try_recv().unwrap(), vec![5.0_f32; 4]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pulse_capture_loop_stops_immediately_when_already_disconnected() {
+        let (tx, _rx) = broadcast::channel::<Vec<f32>>(4);
+        let is_disconnected = AtomicBool::new(true);
+        let mut reads = 0_usize;
+
+        run_pulse_capture_loop(
+            |_buf| {
+                reads += 1;
+                Ok::<(), &'static str>(())
+            },
+            2,
+            32,
+            &tx,
+            &is_disconnected,
+            "test-source",
+        );
+
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn pulse_capture_loop_marks_disconnected_and_exits_on_read_error() {
+        let (tx, mut rx) = broadcast::channel::<Vec<f32>>(4);
+        let is_disconnected = AtomicBool::new(false);
+        let mut reads = 0_usize;
+
+        run_pulse_capture_loop(
+            |buf| {
+                reads += 1;
+                if reads == 1 {
+                    for slot in buf.chunks_exact_mut(4) {
+                        slot.copy_from_slice(&1.0_f32.to_ne_bytes());
+                    }
+                    Ok(())
+                } else {
+                    Err("simulated pulse read failure")
+                }
+            },
+            2,
+            32,
+            &tx,
+            &is_disconnected,
+            "test-source",
+        );
+
+        assert_eq!(reads, 2);
+        assert!(is_disconnected.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv().unwrap(), vec![1.0_f32; 4]);
+        assert!(rx.try_recv().is_err());
     }
 }
