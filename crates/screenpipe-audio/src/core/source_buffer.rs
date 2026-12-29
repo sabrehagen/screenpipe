@@ -269,7 +269,8 @@ impl SourceBuffer {
                 break;
             }
         }
-        self.surplus_window.push_back((now, self.cumulative_surplus_ms));
+        self.surplus_window
+            .push_back((now, self.cumulative_surplus_ms));
         if self.surplus_window.len() == 1 {
             self.cumulative_surplus_ms = 0.0;
             if let Some(entry) = self.surplus_window.front_mut() {
