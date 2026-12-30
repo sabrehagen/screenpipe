@@ -124,7 +124,13 @@ jobs:
           GGML_AVX512_VBMI: 'OFF'
           GGML_AVX512_VNNI: 'OFF'
           GGML_NATIVE: 'OFF'
-        run: bunx tauri build --bundles deb --features redact-onnx-cpu,vulkan
+        run: |
+          set -euo pipefail
+          VULKAN_DEB_CONFIG="$RUNNER_TEMP/tauri.linux.vulkan.conf.json"
+          jq '{bundle: {linux: {deb: {depends: ((.bundle.linux.deb.depends // []) + ["libvulkan1"] | unique)}}}}' \
+            src-tauri/tauri.linux.conf.json > "$VULKAN_DEB_CONFIG"
+          cat "$VULKAN_DEB_CONFIG"
+          bunx tauri build --bundles deb --config "$VULKAN_DEB_CONFIG" --features redact-onnx-cpu,vulkan
 
       - name: Verify deb Vulkan linkage and dependencies
         run: |
@@ -133,7 +139,12 @@ jobs:
           test -f "$DEB"
           dpkg-deb -I "$DEB"
           DEPENDS=$(dpkg-deb -f "$DEB" Depends)
-          echo "$DEPENDS" | grep -qw "libvulkan1"
+          for dep in libvulkan1 libopenblas0 ffmpeg tesseract-ocr; do
+            echo "$DEPENDS" | grep -qw "$dep" || {
+              echo "::error::$dep missing from .deb Depends ($DEPENDS)"
+              exit 1
+            }
+          done
           TMPDIR=$(mktemp -d)
           trap 'rm -rf "$TMPDIR"' EXIT
           dpkg-deb -x "$DEB" "$TMPDIR"
