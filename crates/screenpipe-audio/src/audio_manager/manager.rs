@@ -81,6 +81,34 @@ use serde::{Deserialize, Serialize};
 static LAST_AUDIO_PROCESS_ERROR_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 const AUDIO_PROCESS_ERROR_SENTRY_INTERVAL_SECS: u64 = 300;
 
+/// Resample `audio` to `SAMPLE_RATE` (16 kHz) at most once so early MP4
+/// persistence and downstream VAD/STT share the same `Arc<Vec<f32>>` without
+/// running rubato a second time or cloning the sample buffer.
+///
+/// On resampling failure (e.g. an invalid 0 Hz sample rate), logs the error and
+/// leaves `audio` untouched so downstream processing still surfaces the error
+/// while early persistence retains its fallback buffer.
+fn resample_chunk_once(mut audio: AudioInput) -> (AudioInput, Arc<Vec<f32>>) {
+    if audio.sample_rate == SAMPLE_RATE {
+        let write_data = Arc::clone(&audio.data);
+        return (audio, write_data);
+    }
+
+    match resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE) {
+        Ok(resampled) => {
+            let shared = Arc::new(resampled);
+            audio.data = Arc::clone(&shared);
+            audio.sample_rate = SAMPLE_RATE;
+            (audio, shared)
+        }
+        Err(e) => {
+            error!("failed to resample for early persist: {:?}", e);
+            let fallback = Arc::clone(&audio.data);
+            (audio, fallback)
+        }
+    }
+}
+
 fn log_audio_process_error(e: &anyhow::Error) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1572,7 +1600,7 @@ impl AudioManager {
             let mut deferral_started: Option<std::time::Instant> = None;
 
             // Waiting for capture must yield the worker and remain abortable.
-            while let Ok(audio) = whisper_receiver.recv_async().await {
+            while let Ok(mut audio) = whisper_receiver.recv_async().await {
                 metrics.record_chunk_received();
                 debug!("received audio from device: {:?}", audio.device.name);
 
@@ -1629,34 +1657,38 @@ impl AudioManager {
                 // retranscribed later. The raw pipeline only appends transcripts to the ledger.
                 let persisted_file_path = if let (Some(db), Some(out)) = (&db, &output_path) {
                     let queued_sample_count = audio.data.len();
+                    let queued_sample_rate = audio.sample_rate;
                     let queued_duration_seconds =
-                        queued_sample_count as f64 / audio.sample_rate as f64;
-                    let resampled = if audio.sample_rate != SAMPLE_RATE {
-                        match resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                error!("failed to resample for early persist: {:?}", e);
-                                audio.data.as_ref().to_vec()
-                            }
-                        }
-                    } else {
-                        audio.data.as_ref().to_vec()
-                    };
+                        queued_sample_count as f64 / queued_sample_rate as f64;
                     let capture_dt =
                         chrono::DateTime::from_timestamp(audio.capture_timestamp as i64, 0);
                     let device_name = audio.device.to_string();
                     let out = out.clone();
                     let write_output = out.clone();
-                    let write_result = tokio::task::spawn_blocking(move || {
-                        write_audio_to_new_file(
-                            &resampled,
+                    let persist_input = audio.clone();
+                    let persist_result = tokio::task::spawn_blocking(move || {
+                        let (resampled_audio, write_data) = resample_chunk_once(persist_input);
+                        let write_res = write_audio_to_new_file(
+                            write_data.as_ref(),
                             SAMPLE_RATE,
                             &device_name,
                             &write_output,
                             capture_dt,
-                        )
+                        );
+                        (resampled_audio, write_res)
                     })
                     .await;
+
+                    let write_result = match persist_result {
+                        Ok((resampled_audio, write_res)) => {
+                            // Reuse the 16 kHz resampled buffer so
+                            // process_audio_input_with_optional_db() does not
+                            // resample the same chunk a second time.
+                            audio = resampled_audio;
+                            Ok(write_res)
+                        }
+                        Err(e) => Err(e),
+                    };
 
                     match write_result {
                         Ok(Ok(path)) => {
@@ -1664,7 +1696,7 @@ impl AudioManager {
                                 "audio persistence write succeeded for {}: samples={}, sample_rate={}Hz, duration={:.3}s, capture_timestamp={}, path={}",
                                 audio.device,
                                 queued_sample_count,
-                                audio.sample_rate,
+                                queued_sample_rate,
                                 queued_duration_seconds,
                                 audio.capture_timestamp,
                                 path
@@ -1736,7 +1768,7 @@ impl AudioManager {
                                 "audio persistence write failed for {}: samples={}, sample_rate={}Hz, duration={:.3}s, cause={:?}",
                                 audio.device,
                                 queued_sample_count,
-                                audio.sample_rate,
+                                queued_sample_rate,
                                 queued_duration_seconds,
                                 e
                             );
@@ -1747,7 +1779,7 @@ impl AudioManager {
                                 "audio persistence worker failed for {}: samples={}, sample_rate={}Hz, duration={:.3}s, cause={}",
                                 audio.device,
                                 queued_sample_count,
-                                audio.sample_rate,
+                                queued_sample_rate,
                                 queued_duration_seconds,
                                 e
                             );
@@ -4420,6 +4452,197 @@ mod tests {
 
         recordings.abort();
         transcripts.abort();
+        db.close().await;
+    }
+
+    #[test]
+    fn resample_chunk_once_reuses_16khz_buffer_without_second_resample() {
+        let samples_48k: Vec<f32> = (0..48_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let input = AudioInput {
+            data: Arc::new(samples_48k),
+            sample_rate: 48_000,
+            channels: 1,
+            device: Arc::new(AudioDevice::new("alsa_output".into(), DeviceType::Output)),
+            capture_timestamp: 1_700_000_000,
+        };
+
+        let (resampled_audio, write_data) = resample_chunk_once(input);
+        assert_eq!(resampled_audio.sample_rate, SAMPLE_RATE);
+        assert!(
+            Arc::ptr_eq(&resampled_audio.data, &write_data),
+            "early persistence and downstream AudioInput must share the same 16 kHz buffer"
+        );
+        assert!(
+            (resampled_audio.data.len() as i64 - 16_000).abs() <= 128,
+            "expected ~16k resampled samples, got {}",
+            resampled_audio.data.len()
+        );
+
+        // Passing the already-16kHz AudioInput through again must be a zero-copy no-op.
+        let before_ptr = Arc::clone(&resampled_audio.data);
+        let (reused_audio, reused_write) = resample_chunk_once(resampled_audio);
+        assert!(Arc::ptr_eq(&before_ptr, &reused_audio.data));
+        assert!(Arc::ptr_eq(&before_ptr, &reused_write));
+    }
+
+    #[test]
+    fn resample_chunk_once_native_16khz_avoids_copy() {
+        let original = Arc::new(vec![0.1f32; 16_000]);
+        let input = AudioInput {
+            data: Arc::clone(&original),
+            sample_rate: SAMPLE_RATE,
+            channels: 1,
+            device: Arc::new(AudioDevice::new("native 16k mic".into(), DeviceType::Input)),
+            capture_timestamp: 1_700_000_001,
+        };
+
+        let (out_audio, write_data) = resample_chunk_once(input);
+        assert_eq!(out_audio.sample_rate, SAMPLE_RATE);
+        assert!(Arc::ptr_eq(&original, &out_audio.data));
+        assert!(Arc::ptr_eq(&original, &write_data));
+    }
+
+    #[test]
+    fn resample_chunk_once_preserves_invalid_rate_on_error() {
+        let original = Arc::new(vec![0.1f32; 480]);
+        let input = AudioInput {
+            data: Arc::clone(&original),
+            sample_rate: 0,
+            channels: 1,
+            device: Arc::new(AudioDevice::new("broken device".into(), DeviceType::Input)),
+            capture_timestamp: 1_700_000_002,
+        };
+
+        let (out_audio, write_data) = resample_chunk_once(input);
+        assert_eq!(
+            out_audio.sample_rate, 0,
+            "invalid sample_rate must remain untouched so downstream error metrics fire"
+        );
+        assert!(Arc::ptr_eq(&original, &out_audio.data));
+        assert!(Arc::ptr_eq(&original, &write_data));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receiver_handler_persists_48khz_chunk_and_forwards_16khz_to_vad() {
+        use vad_rs::VadStatus;
+
+        struct CountingSilenceVad {
+            calls: Arc<AtomicUsize>,
+        }
+        impl VadEngine for CountingSilenceVad {
+            fn is_voice_segment(&mut self, _: &[f32]) -> Result<bool> {
+                Ok(false)
+            }
+            fn audio_type(&mut self, _: &[f32]) -> Result<VadStatus> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(VadStatus::Silence)
+            }
+            fn set_speech_threshold(&mut self, _: Option<f32>) {}
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("db.sqlite");
+        let db = Arc::new(
+            DatabaseManager::new(db_path.to_str().unwrap(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let mut manager = AudioManager::new(
+            AudioManagerOptions {
+                is_disabled: true,
+                output_path: Some(tmp.path().to_path_buf()),
+                transcription_engine: Arc::new(AudioTranscriptionEngine::Disabled),
+                audio_capture_mode: AudioCaptureMode::Always,
+                transcription_mode: TranscriptionMode::Realtime,
+                ..Default::default()
+            },
+            db.clone(),
+        )
+        .await
+        .unwrap();
+
+        let vad_calls = Arc::new(AtomicUsize::new(0));
+        manager.vad_engine = Arc::new(Mutex::new(Box::new(CountingSilenceVad {
+            calls: Arc::clone(&vad_calls),
+        })));
+        let handler = manager.start_audio_receiver_handler().await.unwrap();
+
+        let samples_48k: Vec<f32> = (0..48_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let expected_16k = resample(&samples_48k, 48_000, SAMPLE_RATE).unwrap();
+        let expected_vad_frames = expected_16k.len().div_ceil(512);
+
+        let now = chrono::Utc::now().timestamp() as u64;
+        manager
+            .recording_sender
+            .send_async(AudioInput {
+                data: Arc::new(samples_48k),
+                sample_rate: 48_000,
+                channels: 1,
+                device: Arc::new(AudioDevice::new("alsa_input".into(), DeviceType::Input)),
+                capture_timestamp: now,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.metrics.snapshot().vad_rejected < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("48 kHz active chunk must finish persistence and VAD");
+
+        assert_eq!(
+            vad_calls.load(Ordering::SeqCst),
+            expected_vad_frames,
+            "VAD must receive the 16 kHz resampled frame count, not 48 kHz"
+        );
+
+        // A 48 kHz pure-silence chunk must still persist durably to disk + DB
+        // while skipping VAD frames completely (0 additional VAD calls).
+        manager
+            .recording_sender
+            .send_async(AudioInput {
+                data: Arc::new(vec![0.0f32; 48_000]),
+                sample_rate: 48_000,
+                channels: 1,
+                device: Arc::new(AudioDevice::new("alsa_output".into(), DeviceType::Output)),
+                capture_timestamp: now + 30,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.metrics.snapshot().vad_rejected < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("48 kHz silent chunk must finish persistence and VAD short-circuit");
+
+        assert_eq!(
+            vad_calls.load(Ordering::SeqCst),
+            expected_vad_frames,
+            "silent 48 kHz chunk must invoke 0 VAD frames"
+        );
+
+        let paths: Vec<String> =
+            sqlx::query_scalar("SELECT file_path FROM audio_chunks ORDER BY id ASC")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(paths.len(), 2, "both active and silent chunks must persist durably");
+        for path in &paths {
+            assert!(Path::new(path).is_file(), "persisted file must exist");
+            let (_, rate) = crate::pcm_decode(path).unwrap();
+            assert_eq!(rate, SAMPLE_RATE);
+        }
+
+        handler.abort();
         db.close().await;
     }
 }

@@ -319,25 +319,23 @@ pub(crate) async fn process_audio_input_with_optional_db(
     // even when smart mode defers processing by 20+ minutes.
     let timestamp = audio.capture_timestamp;
 
-    let audio_data = if audio.sample_rate != SAMPLE_RATE {
-        resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE)?
+    let audio = if audio.sample_rate != SAMPLE_RATE {
+        AudioInput {
+            data: Arc::new(resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE)?),
+            sample_rate: SAMPLE_RATE,
+            channels: audio.channels,
+            device: audio.device,
+            capture_timestamp: audio.capture_timestamp,
+        }
     } else {
-        audio.data.as_ref().to_vec()
-    };
-
-    let audio = AudioInput {
-        data: Arc::new(audio_data.clone()),
-        sample_rate: SAMPLE_RATE,
-        channels: audio.channels,
-        device: audio.device,
-        capture_timestamp: audio.capture_timestamp,
+        audio
     };
 
     let is_output_device = audio.device.device_type == crate::core::device::DeviceType::Output;
     let device_name = audio.device.to_string();
     let loop_embedding_manager = embedding_manager.clone();
     let (mut segments, speech_ratio_ok, speech_ratio) = prepare_segments(
-        &audio_data,
+        audio.data.as_ref(),
         vad_engine,
         segmentation_model_path.as_ref(),
         embedding_manager,
