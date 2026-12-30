@@ -937,10 +937,12 @@ mod tests {
         assert!(build_whisper_chunk_slice(&[], SAMPLE_RATE, &[]).is_none());
         let raw = vec![0.1_f32; SAMPLE_RATE as usize];
         assert!(build_whisper_chunk_slice(&raw, SAMPLE_RATE, &[]).is_none());
-        assert!(
-            build_whisper_chunk_slice(&raw, SAMPLE_RATE, &[make_speech_segment(2.0, 1.0, "1")])
-                .is_none()
-        );
+        assert!(build_whisper_chunk_slice(
+            &raw,
+            SAMPLE_RATE,
+            &[make_speech_segment(2.0, 1.0, "1")]
+        )
+        .is_none());
     }
 
     #[test]
@@ -965,21 +967,35 @@ mod tests {
     #[test]
     fn align_distributes_single_long_whisper_segment_proportionally_across_turns() {
         // One 10-word Whisper segment covering two equal 5s diarization spans.
-        let whisper = vec![timed(0.0, 10.0, "one two three four five six seven eight nine ten")];
+        let whisper = vec![timed(
+            0.0,
+            10.0,
+            "one two three four five six seven eight nine ten",
+        )];
         let spans = vec![(0.0, 5.0), (5.0, 10.0)];
 
         let aligned = align_whisper_segments_to_diarization(&whisper, &spans);
-        assert_eq!(aligned, vec!["one two three four five", "six seven eight nine ten"]);
+        assert_eq!(
+            aligned,
+            vec!["one two three four five", "six seven eight nine ten"]
+        );
     }
 
     #[test]
     fn align_ignores_tiny_boundary_bleed_into_adjacent_span() {
         // 50ms timestamp bleed into span 1 out of a 4s Whisper segment.
-        let whisper = vec![timed(0.0, 4.05, "this belongs strictly to the first speaker")];
+        let whisper = vec![timed(
+            0.0,
+            4.05,
+            "this belongs strictly to the first speaker",
+        )];
         let spans = vec![(0.0, 4.0), (4.0, 8.0)];
 
         let aligned = align_whisper_segments_to_diarization(&whisper, &spans);
-        assert_eq!(aligned, vec!["this belongs strictly to the first speaker", ""]);
+        assert_eq!(
+            aligned,
+            vec!["this belongs strictly to the first speaker", ""]
+        );
     }
 
     #[test]

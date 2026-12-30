@@ -1516,11 +1516,10 @@ async fn run_whisper_timed_with_recovery(
             };
             *shared_context
                 .lock()
-                .map_err(|e| anyhow!("whisper context lock: {e}"))? =
-                WhisperSharedContext::Ready {
-                    context: cpu_context.clone(),
-                    gpu_active: false,
-                };
+                .map_err(|e| anyhow!("whisper context lock: {e}"))? = WhisperSharedContext::Ready {
+                context: cpu_context.clone(),
+                gpu_active: false,
+            };
             *state = Some(cpu_state);
             *context = Some(cpu_context);
             let recovered = process_with_whisper_timed(
