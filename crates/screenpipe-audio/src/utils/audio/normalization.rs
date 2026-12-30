@@ -83,8 +83,10 @@ mod tests {
         let via_stats = normalize_v2_with_stats(&quiet_burst, rms, peak);
         assert_eq!(direct, via_stats);
 
+        // 1/8-duty sine burst: rms_scaling (0.2 / 0.0005 = 400) < peak_scaling (0.95 / 0.002 = 475),
+        // so normalization reaches TARGET_RMS (0.2) with peak ~0.80.
         let (norm_rms, norm_peak) = rms_and_peak(&direct);
-        assert!(norm_peak > 0.9 && norm_peak <= 0.9501, "peak={norm_peak}");
-        assert!(norm_rms > 0.01 && norm_rms <= 0.2001, "rms={norm_rms}");
+        assert!((norm_rms - 0.2).abs() < 1e-3, "rms={norm_rms}");
+        assert!(norm_peak > 0.75 && norm_peak <= 0.9501, "peak={norm_peak}");
     }
 }
