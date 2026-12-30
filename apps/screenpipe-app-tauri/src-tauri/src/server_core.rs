@@ -147,22 +147,15 @@ async fn initialize_frame_privacy_policy(
 fn should_notify_openai_compatible_failure(
     previous_error_count: u64,
     current_error_count: u64,
-    previous_empty_count: u64,
-    current_empty_count: u64,
-    previous_completed_count: u64,
-    current_completed_count: u64,
     last_notification: Option<Instant>,
     now: Instant,
 ) -> bool {
-    let failed_request = current_error_count > previous_error_count;
-    // VAD already filters for speech before this stage. A run of empty
-    // responses with no successful transcript is therefore a strong signal
-    // that the endpoint accepted the request but is not producing indexable
-    // data, rather than normal silence.
-    let repeated_empty_responses = current_empty_count.saturating_sub(previous_empty_count) >= 3
-        && current_completed_count == previous_completed_count;
-
-    (failed_request || repeated_empty_responses)
+    // Only notify on actual endpoint/transport transcription errors. Non-speech
+    // audio that passes VAD (e.g. keyboard clicks or ambient noise split into
+    // multiple sub-segments) legitimately produces empty transcripts on
+    // non-hallucinating models such as Parakeet and must not be reported as an
+    // endpoint failure.
+    current_error_count > previous_error_count
         && last_notification.is_none_or(|last| {
             now.duration_since(last) >= OPENAI_COMPATIBLE_FAILURE_NOTIFICATION_COOLDOWN
         })
@@ -173,34 +166,30 @@ fn monitor_openai_compatible_transcription_failures(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut previous_error_count = metrics.transcription_errors.load(Ordering::Relaxed);
-        let mut previous_empty_count = metrics.transcriptions_empty.load(Ordering::Relaxed);
-        let mut previous_completed_count = metrics.transcriptions_completed.load(Ordering::Relaxed);
         let mut last_notification = None;
 
         loop {
             tokio::time::sleep(OPENAI_COMPATIBLE_FAILURE_POLL_INTERVAL).await;
             let current_error_count = metrics.transcription_errors.load(Ordering::Relaxed);
-            let current_empty_count = metrics.transcriptions_empty.load(Ordering::Relaxed);
-            let current_completed_count = metrics.transcriptions_completed.load(Ordering::Relaxed);
             let now = Instant::now();
 
             if should_notify_openai_compatible_failure(
                 previous_error_count,
                 current_error_count,
-                previous_empty_count,
-                current_empty_count,
-                previous_completed_count,
-                current_completed_count,
                 last_notification,
                 now,
             ) {
-                crate::notifications::client::send_typed_with_priority(crate::localization::ui_text("OpenAI Compatible transcription is failing"), crate::localization::ui_text("Screenpipe is still recording audio, but the endpoint is failing or returning empty transcripts, so new audio may not be searchable. Check Settings and run Test and enable again."), "system", Some(20_000), crate::notifications::store::NotificationPriority::High);
+                crate::notifications::client::send_typed_with_priority(
+                    crate::localization::ui_text("OpenAI Compatible transcription is failing"),
+                    crate::localization::ui_text("Screenpipe is still recording audio, but the endpoint is failing, so new audio may not be searchable. Check Settings and run Test and enable again."),
+                    "system",
+                    Some(20_000),
+                    crate::notifications::store::NotificationPriority::High,
+                );
                 last_notification = Some(now);
             }
 
             previous_error_count = current_error_count;
-            previous_empty_count = current_empty_count;
-            previous_completed_count = current_completed_count;
         }
     })
 }
@@ -1966,35 +1955,17 @@ mod tests {
     #[test]
     fn openai_compatible_failure_notifications_are_rate_limited() {
         let now = Instant::now();
-        assert!(should_notify_openai_compatible_failure(
-            2, 3, 0, 0, 0, 0, None, now
-        ));
-        assert!(!should_notify_openai_compatible_failure(
-            3, 3, 0, 0, 0, 0, None, now
-        ));
-        assert!(should_notify_openai_compatible_failure(
-            3, 3, 1, 4, 10, 10, None, now
-        ));
-        assert!(!should_notify_openai_compatible_failure(
-            3, 3, 1, 4, 10, 11, None, now
-        ));
+        assert!(should_notify_openai_compatible_failure(2, 3, None, now));
+        assert!(!should_notify_openai_compatible_failure(3, 3, None, now));
         assert!(!should_notify_openai_compatible_failure(
             3,
             4,
-            0,
-            0,
-            0,
-            0,
             Some(now),
             now + Duration::from_secs(1),
         ));
         assert!(should_notify_openai_compatible_failure(
             3,
             4,
-            0,
-            0,
-            0,
-            0,
             Some(now),
             now + OPENAI_COMPATIBLE_FAILURE_NOTIFICATION_COOLDOWN,
         ));
