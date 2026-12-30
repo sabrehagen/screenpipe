@@ -98,7 +98,8 @@ pub async fn prepare_segments(
         // System audio (YouTube, Zoom speaker output) often has background music
         // mixed with speech, reducing Silero's confidence below the default 0.5.
         if is_output_device {
-            vad.guard.set_speech_threshold(Some(crate::vad::OUTPUT_SPEECH_THRESHOLD));
+            vad.guard
+                .set_speech_threshold(Some(crate::vad::OUTPUT_SPEECH_THRESHOLD));
         }
 
         let total_frames = audio_data.len().div_ceil(frame_size);
@@ -286,8 +287,15 @@ mod tests {
         assert!(!admitted);
         assert_eq!(ratio, 0.0);
         assert!(segments.recv().await.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "silent chunk must skip VAD");
-        assert!(thresholds.lock().unwrap().is_empty(), "silent chunk must not touch VAD threshold");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "silent chunk must skip VAD"
+        );
+        assert!(
+            thresholds.lock().unwrap().is_empty(),
+            "silent chunk must not touch VAD threshold"
+        );
     }
 
     #[tokio::test]
@@ -377,7 +385,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(admitted, "quiet valid burst must survive pre-VAD gate, ratio={ratio}");
+        assert!(
+            admitted,
+            "quiet valid burst must survive pre-VAD gate, ratio={ratio}"
+        );
         assert!(calls.load(Ordering::SeqCst) > 0);
         let seg = segments.recv().await.expect("normalized segment emitted");
         assert_eq!(seg.samples.len(), audio.len());

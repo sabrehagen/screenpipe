@@ -4635,7 +4635,11 @@ mod tests {
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(paths.len(), 2, "both active and silent chunks must persist durably");
+        assert_eq!(
+            paths.len(),
+            2,
+            "both active and silent chunks must persist durably"
+        );
         for path in &paths {
             assert!(Path::new(path).is_file(), "persisted file must exist");
             let (_, rate) = crate::pcm_decode(path).unwrap();

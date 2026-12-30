@@ -321,7 +321,11 @@ pub(crate) async fn process_audio_input_with_optional_db(
 
     let audio = if audio.sample_rate != SAMPLE_RATE {
         AudioInput {
-            data: Arc::new(resample(audio.data.as_ref(), audio.sample_rate, SAMPLE_RATE)?),
+            data: Arc::new(resample(
+                audio.data.as_ref(),
+                audio.sample_rate,
+                SAMPLE_RATE,
+            )?),
             sample_rate: SAMPLE_RATE,
             channels: audio.channels,
             device: audio.device,
