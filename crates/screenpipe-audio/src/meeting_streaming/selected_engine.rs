@@ -320,6 +320,7 @@ fn selected_engine_model(session: &TranscriptionSession) -> Option<String> {
         TranscriptionSession::OpenAICompatible { .. } => {
             AudioTranscriptionEngine::OpenAICompatible.to_string()
         }
+        TranscriptionSession::Handy { .. } => AudioTranscriptionEngine::Handy.to_string(),
         TranscriptionSession::Disabled => AudioTranscriptionEngine::Disabled.to_string(),
     };
     Some(model)

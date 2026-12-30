@@ -37,6 +37,7 @@ pub use transcription::stt::stt;
 pub use transcription::{AudioInput, TranscriptionResult};
 pub mod speaker;
 pub mod transcription;
+pub use transcription::handy::{HandyTranscriptionConfig, DEFAULT_HANDY_IDLE_UNLOAD_SECS};
 pub use transcription::stt::{
     OpenAICompatibleConfig, DEFAULT_OPENAI_COMPATIBLE_ENDPOINT, DEFAULT_OPENAI_COMPATIBLE_MODEL,
     OPENAI_COMPATIBLE_TIMEOUT_SECS,

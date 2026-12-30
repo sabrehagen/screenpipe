@@ -18,6 +18,7 @@ pub enum AudioTranscriptionEngine {
     Qwen3Asr,
     Parakeet,
     ParakeetMlx,
+    Handy,
     Disabled,
 }
 
@@ -27,11 +28,12 @@ impl AudioTranscriptionEngine {
     /// ggml) and Qwen3 (antirez C kernels). Initializing them on a CPU
     /// without AVX2 raises STATUS_ILLEGAL_INSTRUCTION (0xc000001d).
     /// Parakeet runs on ONNX Runtime, which does its own runtime CPUID
-    /// dispatch; cloud engines run no local kernels at all.
+    /// dispatch; Handy runs out-of-process with dynamic backends; cloud
+    /// engines run no local kernels at all.
     pub fn requires_avx2(&self) -> bool {
         match self {
             Self::Qwen3Asr => !cfg!(target_os = "windows"),
-            Self::Deepgram | Self::OpenAICompatible | Self::Disabled => false,
+            Self::Deepgram | Self::OpenAICompatible | Self::Handy | Self::Disabled => false,
             Self::Parakeet | Self::ParakeetMlx => false, // ONNX Runtime: runtime CPU dispatch
             _ => true,                                   // all Whisper variants (ggml)
         }
@@ -53,6 +55,7 @@ impl std::str::FromStr for AudioTranscriptionEngine {
             "qwen3-asr" => Ok(Self::Qwen3Asr),
             "parakeet" | "parakeet-tdt-0.6b-v2" => Ok(Self::Parakeet),
             "parakeet-mlx" => Ok(Self::ParakeetMlx),
+            "handy" | "handy-parakeet" => Ok(Self::Handy),
             "disabled" => Ok(Self::Disabled),
             _ => Err(format!("unknown audio engine: {s}")),
         }
@@ -77,6 +80,7 @@ impl fmt::Display for AudioTranscriptionEngine {
             AudioTranscriptionEngine::Qwen3Asr => write!(f, "Qwen3Asr"),
             AudioTranscriptionEngine::Parakeet => write!(f, "Parakeet"),
             AudioTranscriptionEngine::ParakeetMlx => write!(f, "ParakeetMlx"),
+            AudioTranscriptionEngine::Handy => write!(f, "Handy"),
             AudioTranscriptionEngine::Disabled => write!(f, "Disabled"),
         }
     }
@@ -157,6 +161,21 @@ mod tests {
     }
 
     #[test]
+    fn from_str_handy() {
+        assert_eq!(
+            "handy".parse::<AudioTranscriptionEngine>().unwrap(),
+            AudioTranscriptionEngine::Handy
+        );
+        assert_eq!(
+            "handy-parakeet"
+                .parse::<AudioTranscriptionEngine>()
+                .unwrap(),
+            AudioTranscriptionEngine::Handy
+        );
+        assert_eq!(AudioTranscriptionEngine::Handy.to_string(), "Handy");
+    }
+
+    #[test]
     fn from_str_disabled() {
         assert_eq!(
             "disabled".parse::<AudioTranscriptionEngine>().unwrap(),
@@ -181,6 +200,7 @@ mod tests {
         );
         assert!(!AudioTranscriptionEngine::Parakeet.requires_avx2());
         assert!(!AudioTranscriptionEngine::ParakeetMlx.requires_avx2());
+        assert!(!AudioTranscriptionEngine::Handy.requires_avx2());
         assert!(!AudioTranscriptionEngine::Deepgram.requires_avx2());
         assert!(!AudioTranscriptionEngine::OpenAICompatible.requires_avx2());
         assert!(!AudioTranscriptionEngine::Disabled.requires_avx2());

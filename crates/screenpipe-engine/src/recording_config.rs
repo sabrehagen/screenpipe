@@ -7,6 +7,7 @@ use screenpipe_audio::audio_manager::AudioManagerBuilder;
 use screenpipe_audio::core::engine::AudioTranscriptionEngine;
 use screenpipe_audio::meeting_streaming::MeetingStreamingConfig;
 use screenpipe_audio::transcription::deepgram::DeepgramTranscriptionConfig;
+use screenpipe_audio::transcription::handy::HandyTranscriptionConfig;
 use screenpipe_audio::transcription::VocabularyEntry;
 use screenpipe_audio::vad::VadEngineEnum;
 use screenpipe_config::{ChannelConfig, DbConfig, DomainRule, SemanticContextMode, UrlRule};
@@ -160,6 +161,10 @@ pub struct RecordingConfig {
     pub openai_compatible_model: Option<String>,
     pub openai_compatible_headers: Option<std::collections::HashMap<String, String>>,
     pub openai_compatible_raw_audio: bool,
+
+    // Handy `--transcribe-worker` transcription
+    pub handy_binary_path: Option<String>,
+    pub handy_model_path: Option<String>,
 
     // Workflow events
     /// Enable AI workflow event detection (cloud, requires subscription).
@@ -407,6 +412,8 @@ impl RecordingConfig {
             openai_compatible_model: settings.openai_compatible_model.clone(),
             openai_compatible_headers: settings.openai_compatible_headers.clone(),
             openai_compatible_raw_audio: settings.openai_compatible_raw_audio,
+            handy_binary_path: settings.handy_binary_path.clone(),
+            handy_model_path: settings.handy_model_path.clone(),
             user_name: settings.user_name.clone(),
             video_quality: settings.video_quality.clone(),
             screenshot_frame_rate: settings.screenshot_frame_rate,
@@ -536,6 +543,18 @@ impl RecordingConfig {
         output_path: PathBuf,
         audio_devices: Vec<String>,
     ) -> AudioManagerBuilder {
+        let handy_config = if self.audio_transcription_engine == AudioTranscriptionEngine::Handy
+            || self.handy_binary_path.is_some()
+            || self.handy_model_path.is_some()
+        {
+            Some(HandyTranscriptionConfig::from_overrides(
+                self.handy_binary_path.clone(),
+                self.handy_model_path.clone(),
+            ))
+        } else {
+            None
+        };
+
         AudioManagerBuilder::new()
             .is_disabled(self.disable_audio)
             .audio_chunk_duration(Duration::from_secs(self.audio_chunk_duration))
@@ -551,6 +570,7 @@ impl RecordingConfig {
             .macos_input_vpio_enabled(self.macos_input_vpio_enabled)
             .screenpipe_aec_enabled(self.screenpipe_aec_enabled)
             .deepgram_config(self.deepgram_config.clone())
+            .handy_config(handy_config)
             .output_path(output_path)
             .pii_removal_scope(self.pii_removal_scope)
             .filter_music(self.filter_music)
@@ -724,6 +744,28 @@ mod tests {
         let c = build(&settings_with(false, false));
         assert_eq!(c.listen_address, Ipv4Addr::LOCALHOST);
         assert!(!c.api_auth);
+    }
+
+    #[test]
+    fn handy_engine_and_overrides_flow_into_recording_config() {
+        let settings = screenpipe_config::RecordingSettings {
+            audio_transcription_engine: "handy".to_string(),
+            handy_binary_path: Some("/usr/bin/handy".to_string()),
+            handy_model_path: Some(
+                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let c = build(&settings);
+        assert_eq!(c.audio_transcription_engine, AudioTranscriptionEngine::Handy);
+        assert_eq!(c.handy_binary_path.as_deref(), Some("/usr/bin/handy"));
+        assert_eq!(
+            c.handy_model_path.as_deref(),
+            Some(
+                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
+            )
+        );
     }
 
     #[test]

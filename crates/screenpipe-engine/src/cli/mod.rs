@@ -79,6 +79,9 @@ pub enum CliAudioTranscriptionEngine {
     Qwen3Asr,
     #[clap(name = "parakeet")]
     Parakeet,
+    /// Use Handy's isolated `--transcribe-worker` (GGUF/Vulkan GPU Parakeet, etc.)
+    #[clap(name = "handy")]
+    Handy,
     /// Disable transcription (audio capture only, no speech-to-text)
     #[clap(name = "disabled")]
     Disabled,
@@ -107,6 +110,7 @@ fn cli_engine_to_str(engine: &CliAudioTranscriptionEngine) -> &'static str {
         CliAudioTranscriptionEngine::OpenAICompatible => "openai-compatible",
         CliAudioTranscriptionEngine::Qwen3Asr => "qwen3-asr",
         CliAudioTranscriptionEngine::Parakeet => "parakeet",
+        CliAudioTranscriptionEngine::Handy => "handy",
         CliAudioTranscriptionEngine::Disabled => "disabled",
     }
 }
@@ -136,6 +140,7 @@ impl From<CliAudioTranscriptionEngine> for CoreAudioTranscriptionEngine {
             }
             CliAudioTranscriptionEngine::Qwen3Asr => CoreAudioTranscriptionEngine::Qwen3Asr,
             CliAudioTranscriptionEngine::Parakeet => CoreAudioTranscriptionEngine::Parakeet,
+            CliAudioTranscriptionEngine::Handy => CoreAudioTranscriptionEngine::Handy,
             CliAudioTranscriptionEngine::Disabled => CoreAudioTranscriptionEngine::Disabled,
         }
     }
@@ -514,6 +519,14 @@ pub struct RecordArgs {
     /// Audio transcription engine to use
     #[arg(short = 'a', long, value_enum, default_value_t = default_audio_engine())]
     pub audio_transcription_engine: CliAudioTranscriptionEngine,
+
+    /// Optional path to the Handy executable for `--audio-transcription-engine handy`.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub handy_binary_path: Option<String>,
+
+    /// Optional path or Handy model ID for `--audio-transcription-engine handy`.
+    #[arg(long)]
+    pub handy_model_path: Option<String>,
 
     /// Monitor IDs to record. May be specified multiple times.
     /// When set, only the listed monitors are recorded (implies
@@ -943,6 +956,8 @@ pub struct RecordArgSources {
     pub macos_input_vpio_enabled: bool,
     pub screenpipe_aec_enabled: bool,
     pub audio_transcription_engine: bool,
+    pub handy_binary_path: bool,
+    pub handy_model_path: bool,
     pub monitor_id: bool,
     pub use_all_monitors: bool,
     pub language: bool,
@@ -1013,6 +1028,8 @@ impl RecordArgSources {
             macos_input_vpio_enabled: from_command_line(record, "macos_input_vpio_enabled"),
             screenpipe_aec_enabled: from_command_line(record, "screenpipe_aec_enabled"),
             audio_transcription_engine: from_command_line(record, "audio_transcription_engine"),
+            handy_binary_path: from_command_line(record, "handy_binary_path"),
+            handy_model_path: from_command_line(record, "handy_model_path"),
             monitor_id: from_command_line(record, "monitor_id"),
             use_all_monitors: from_command_line(record, "use_all_monitors"),
             language: from_command_line(record, "language"),
@@ -1075,6 +1092,8 @@ impl RecordArgSources {
             || self.macos_input_vpio_enabled
             || self.screenpipe_aec_enabled
             || self.audio_transcription_engine
+            || self.handy_binary_path
+            || self.handy_model_path
             || self.monitor_id
             || self.use_all_monitors
             || self.language
@@ -1280,6 +1299,8 @@ impl RecordArgs {
             pii_redaction_pseudonyms: self.pii_redaction_pseudonyms,
             filter_music: self.filter_music,
             audio_transcription_engine: engine_str.to_string(),
+            handy_binary_path: self.handy_binary_path.clone(),
+            handy_model_path: self.handy_model_path.clone(),
             transcription_mode: mode_str.to_string(),
             audio_devices: self.audio_device.clone(),
             use_system_default_audio: self.use_system_default_audio,
@@ -1565,6 +1586,12 @@ impl RecordArgs {
         if sources.audio_transcription_engine {
             settings.audio_transcription_engine =
                 cli_engine_to_str(&self.audio_transcription_engine).to_string();
+        }
+        if sources.handy_binary_path {
+            settings.handy_binary_path = self.handy_binary_path.clone();
+        }
+        if sources.handy_model_path {
+            settings.handy_model_path = self.handy_model_path.clone();
         }
         if sources.monitor_id {
             settings.monitor_ids = self.monitor_id.iter().map(|id| id.to_string()).collect();
@@ -3127,6 +3154,39 @@ mod tests {
                 }
             }
         }
+
+        let handy_argv = [
+            "screenpipe",
+            "record",
+            "--audio-transcription-engine",
+            "handy",
+            "--handy-binary-path",
+            "/usr/bin/handy",
+            "--handy-model-path",
+            "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf",
+        ];
+        let handy_args = record_args(handy_argv);
+        let handy_sources = record_sources(handy_argv);
+        assert!(handy_sources.audio_transcription_engine);
+        assert!(handy_sources.handy_binary_path);
+        assert!(handy_sources.handy_model_path);
+        let mut handy_settings = handy_args.to_recording_settings();
+        handy_args.apply_defaults_and_overrides(
+            &mut handy_settings,
+            Some(DeviceTier::Mid),
+            &handy_sources,
+        );
+        assert_eq!(handy_settings.audio_transcription_engine, "handy");
+        assert_eq!(
+            handy_settings.handy_binary_path.as_deref(),
+            Some("/usr/bin/handy")
+        );
+        assert_eq!(
+            handy_settings.handy_model_path.as_deref(),
+            Some(
+                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
+            )
+        );
     }
 
     #[test]

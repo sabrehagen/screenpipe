@@ -838,6 +838,17 @@ pub struct RecordingSettings {
     #[serde(rename = "openaiCompatibleRawAudio", default)]
     pub openai_compatible_raw_audio: bool,
 
+    /// Optional path to the Handy executable used by the `handy` transcription engine.
+    /// When unset, Screenpipe auto-discovers `handy` from PATH and standard install locations.
+    #[serde(rename = "handyBinaryPath", default)]
+    pub handy_binary_path: Option<String>,
+
+    /// Optional path or Handy model ID for the GGUF model used by the `handy` transcription engine.
+    /// When unset, Screenpipe reads Handy's `settings_store.json` (`selected_model`) or scans
+    /// Handy's local and Hugging Face caches for an installed Parakeet GGUF model.
+    #[serde(rename = "handyModelPath", default)]
+    pub handy_model_path: Option<String>,
+
     // ── System ─────────────────────────────────────────────────────────
     /// HTTP server port for the screenpipe API.
     pub port: u16,
@@ -1036,6 +1047,8 @@ impl Default for RecordingSettings {
             openai_compatible_model: None,
             openai_compatible_headers: None,
             openai_compatible_raw_audio: false,
+            handy_binary_path: None,
+            handy_model_path: None,
             port: 3030,
             power_mode: None,
             recording_detail: RecordingDetail::Auto,
@@ -1403,6 +1416,24 @@ mod tests {
         assert_eq!(
             settings.openai_compatible_endpoint.as_deref(),
             Some("https://api.example.com/v1")
+        );
+    }
+
+    #[test]
+    fn deserializes_handy_engine_settings() {
+        let json = r#"{
+            "audioTranscriptionEngine": "handy",
+            "handyBinaryPath": "/usr/bin/handy",
+            "handyModelPath": "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
+        }"#;
+        let settings: RecordingSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.audio_transcription_engine, "handy");
+        assert_eq!(settings.handy_binary_path.as_deref(), Some("/usr/bin/handy"));
+        assert_eq!(
+            settings.handy_model_path.as_deref(),
+            Some(
+                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
+            )
         );
     }
 

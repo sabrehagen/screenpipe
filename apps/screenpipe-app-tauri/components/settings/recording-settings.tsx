@@ -238,6 +238,7 @@ const TRANSCRIPTION_ENGINE_LABELS: Record<string, string> = {
   "qwen3-asr": "Qwen3-ASR",
   parakeet: "Parakeet",
   "parakeet-mlx": "Parakeet MLX",
+  handy: "Handy (Local GPU)",
   disabled: "Disabled (capture only)",
 };
 
@@ -2861,6 +2862,7 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                       <SelectItem value="whisper-tiny-quantized">Whisper Tiny (fast)</SelectItem>
                       {!isMacOS && <SelectItem value="qwen3-asr">Qwen3-ASR</SelectItem>}
                       <SelectItem value="parakeet">Parakeet{isMacOS ? ui(" (experimental)") : ""}</SelectItem>
+                      <SelectItem value="handy">Handy (Local GPU)</SelectItem>
                     </SelectGroup>
                     <SelectGroup>
                       <SelectLabel className="text-[10px] text-muted-foreground/70 normal-case tracking-wider">Other</SelectLabel>
@@ -2944,6 +2946,49 @@ Your screen is a pipe. Everything you see, hear, and type flows through it. Scre
                 <Button type="button" variant="ghost" size="icon" className="absolute right-0 top-0 h-7 w-7" onClick={() => setShowApiKey(!showApiKey)}>
                   {showApiKey ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
                 </Button>
+              </div>
+            )}
+            {settings.audioTranscriptionEngine === "handy" && (
+              <div className="mt-2 ml-[26px] space-y-2">
+                <p className="text-xs text-muted-foreground">
+                  Uses Handy&apos;s isolated GPU worker (<code>handy --transcribe-worker</code>) with your installed Handy GGUF model (such as Parakeet on Vulkan GPU). Leave both fields blank to auto-detect Handy and its selected model.
+                </p>
+                <div className="space-y-1">
+                  <label htmlFor="handyBinaryPath" className="text-xs text-muted-foreground">
+                    Handy executable path (optional)
+                  </label>
+                  <Input
+                    id="handyBinaryPath"
+                    key={settings.handyBinaryPath ?? ""}
+                    defaultValue={settings.handyBinaryPath || ""}
+                    placeholder={ui("Auto-detect (e.g., /usr/bin/handy)")}
+                    onBlur={(e) => {
+                      const val = e.target.value.trim();
+                      if (val !== (settings.handyBinaryPath || "")) {
+                        handleSettingsChange({ handyBinaryPath: val || undefined }, true);
+                      }
+                    }}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="handyModelPath" className="text-xs text-muted-foreground">
+                    Handy model path or ID (optional)
+                  </label>
+                  <Input
+                    id="handyModelPath"
+                    key={settings.handyModelPath ?? ""}
+                    defaultValue={settings.handyModelPath || ""}
+                    placeholder={ui("Auto-detect from Handy settings (e.g., Parakeet GGUF)")}
+                    onBlur={(e) => {
+                      const val = e.target.value.trim();
+                      if (val !== (settings.handyModelPath || "")) {
+                        handleSettingsChange({ handyModelPath: val || undefined }, true);
+                      }
+                    }}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
               </div>
             )}
             {(settings.audioTranscriptionEngine === "openai-compatible" || isOpenAICompatibleSetupOpen) && (

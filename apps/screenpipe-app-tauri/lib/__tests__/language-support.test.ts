@@ -64,6 +64,8 @@ describe("transcription engine language support", () => {
   it("keeps the broad list for engines with unknown or provider-defined support", () => {
     expect(hasLimitedLanguageSupport("whisper-large-v3-turbo")).toBe(false);
     expect(transcriptionEngineUsesLanguageHints("whisper-large-v3-turbo")).toBe(true);
+    expect(hasLimitedLanguageSupport("handy")).toBe(false);
+    expect(transcriptionEngineUsesLanguageHints("handy")).toBe(true);
     expect(
       filterLanguagesForTranscriptionEngine(
         [Language.english, Language.japanese],

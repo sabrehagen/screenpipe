@@ -331,6 +331,7 @@ pub async fn retranscribe_handler(
 
     let deepgram_config = audio_manager.deepgram_config().await;
     let openai_compatible_config = audio_manager.openai_compatible_config().await;
+    let handy_config = audio_manager.handy_config().await;
     let languages = audio_manager.languages().await;
 
     // Build effective vocabulary: user-provided + prompt words as bias entries
@@ -348,10 +349,11 @@ pub async fn retranscribe_handler(
     }
 
     // 3. Build unified TranscriptionEngine for this retranscription request
-    let transcription_engine = match TranscriptionEngine::new(
+    let transcription_engine = match TranscriptionEngine::new_with_handy(
         engine.clone(),
         deepgram_config,
         openai_compatible_config,
+        handy_config,
         languages,
         effective_vocabulary,
     )
@@ -560,11 +562,13 @@ pub async fn retranscribe_meeting_handler(
 
     let deepgram_config = state.audio_manager.deepgram_config().await;
     let openai_compatible_config = state.audio_manager.openai_compatible_config().await;
+    let handy_config = state.audio_manager.handy_config().await;
     let languages = state.audio_manager.languages().await;
-    let transcription_engine = match TranscriptionEngine::new(
+    let transcription_engine = match TranscriptionEngine::new_with_handy(
         engine.clone(),
         deepgram_config,
         openai_compatible_config,
+        handy_config,
         languages,
         vocabulary,
     )
@@ -834,7 +838,9 @@ fn meeting_retranscribe_max_batch_duration_secs(
 ) -> u64 {
     match engine {
         AudioTranscriptionEngine::Deepgram => 5000,
-        AudioTranscriptionEngine::Parakeet | AudioTranscriptionEngine::ParakeetMlx => 30,
+        AudioTranscriptionEngine::Parakeet
+        | AudioTranscriptionEngine::ParakeetMlx
+        | AudioTranscriptionEngine::Handy => 30,
         _ => screenpipe_audio::audio_manager::max_batch_duration_secs(engine, user_override),
     }
 }
@@ -1000,6 +1006,13 @@ mod tests {
         assert_eq!(
             meeting_retranscribe_max_batch_duration_secs(
                 &AudioTranscriptionEngine::ParakeetMlx,
+                Some(120)
+            ),
+            30
+        );
+        assert_eq!(
+            meeting_retranscribe_max_batch_duration_secs(
+                &AudioTranscriptionEngine::Handy,
                 Some(120)
             ),
             30

@@ -9,6 +9,7 @@ use crate::core::device::AudioDevice;
 pub mod deepgram;
 pub mod diarization;
 pub mod engine;
+pub mod handy;
 pub mod openai_compatible;
 #[cfg(all(
     target_os = "windows",

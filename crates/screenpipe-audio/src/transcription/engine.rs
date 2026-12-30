@@ -7,6 +7,9 @@ use crate::transcription::deepgram::batch::{
     transcribe_with_deepgram, transcribe_with_deepgram_detailed,
 };
 use crate::transcription::deepgram::DeepgramTranscriptionConfig;
+use crate::transcription::handy::{
+    resolve_handy_spec, HandyTranscriptionConfig, HandyWorkerClient,
+};
 use crate::transcription::openai_compatible::batch::transcribe_with_openai_compatible;
 use crate::transcription::whisper::batch::process_with_whisper;
 use crate::transcription::whisper::model::{
@@ -190,6 +193,11 @@ pub enum TranscriptionEngine {
         headers: Option<std::collections::HashMap<String, String>>,
         raw_audio: bool,
     },
+    Handy {
+        client: Arc<HandyWorkerClient>,
+        languages: Vec<Language>,
+        vocabulary: Vec<VocabularyEntry>,
+    },
     Disabled,
 }
 
@@ -248,6 +256,26 @@ impl TranscriptionEngine {
         languages: Vec<Language>,
         vocabulary: Vec<VocabularyEntry>,
     ) -> Result<Self> {
+        Self::new_with_handy(
+            config,
+            deepgram_config,
+            openai_compatible_config,
+            None,
+            languages,
+            vocabulary,
+        )
+        .await
+    }
+
+    /// Factory with optional Handy worker configuration overrides.
+    pub async fn new_with_handy(
+        config: Arc<AudioTranscriptionEngine>,
+        deepgram_config: Option<DeepgramTranscriptionConfig>,
+        openai_compatible_config: Option<crate::transcription::stt::OpenAICompatibleConfig>,
+        handy_config: Option<HandyTranscriptionConfig>,
+        languages: Vec<Language>,
+        vocabulary: Vec<VocabularyEntry>,
+    ) -> Result<Self> {
         let requested = config.clone();
         let model_generation =
             screenpipe_core::health_diagnostics::begin_transcription_model(&config.to_string());
@@ -257,6 +285,7 @@ impl TranscriptionEngine {
             config,
             deepgram_config,
             openai_compatible_config,
+            handy_config,
             languages,
             vocabulary,
             model_generation,
@@ -288,6 +317,7 @@ impl TranscriptionEngine {
         config: Arc<AudioTranscriptionEngine>,
         deepgram_config: Option<DeepgramTranscriptionConfig>,
         openai_compatible_config: Option<crate::transcription::stt::OpenAICompatibleConfig>,
+        handy_config: Option<HandyTranscriptionConfig>,
         languages: Vec<Language>,
         vocabulary: Vec<VocabularyEntry>,
         model_generation: u64,
@@ -602,6 +632,35 @@ impl TranscriptionEngine {
                 }
             }
 
+            AudioTranscriptionEngine::Handy => {
+                let cfg = handy_config.unwrap_or_default();
+                match resolve_handy_spec(&cfg) {
+                    Ok(spec) => {
+                        *observed_path = Some(spec.model_path.clone());
+                        info!(
+                            "transcription engine runtime: Handy worker bin={} model={} backend={:?} device={:?} idle_unload={:?}",
+                            spec.binary_path.display(),
+                            spec.model_path.display(),
+                            spec.backend,
+                            spec.device,
+                            spec.idle_unload,
+                        );
+                        Ok(Self::Handy {
+                            client: Arc::new(HandyWorkerClient::new(spec)),
+                            languages,
+                            vocabulary,
+                        })
+                    }
+                    Err(e) => {
+                        warn!(
+                            "handy transcription engine unavailable ({}); audio capture will continue and transcription can recover once Handy and a GGUF model are installed",
+                            e
+                        );
+                        Ok(Self::Disabled)
+                    }
+                }
+            }
+
             // All Whisper variants
             _ => {
                 info!("transcription engine runtime: Whisper variant={}", *config);
@@ -885,6 +944,15 @@ impl TranscriptionEngine {
                 headers: headers.clone(),
                 raw_audio: *raw_audio,
             }),
+            Self::Handy {
+                client,
+                languages,
+                vocabulary,
+            } => Ok(TranscriptionSession::Handy {
+                client: client.clone(),
+                languages: languages.clone(),
+                vocabulary: merge_keyterms(vocabulary, extra_keyterms),
+            }),
             Self::Disabled => Ok(TranscriptionSession::Disabled),
         }
     }
@@ -912,6 +980,7 @@ impl TranscriptionEngine {
             Self::ParakeetMlx { .. } => AudioTranscriptionEngine::ParakeetMlx,
             Self::Deepgram { .. } => AudioTranscriptionEngine::Deepgram,
             Self::OpenAICompatible { .. } => AudioTranscriptionEngine::OpenAICompatible,
+            Self::Handy { .. } => AudioTranscriptionEngine::Handy,
             Self::Disabled => AudioTranscriptionEngine::Disabled,
         }
     }
@@ -960,6 +1029,11 @@ pub enum TranscriptionSession {
         headers: Option<std::collections::HashMap<String, String>>,
         raw_audio: bool,
     },
+    Handy {
+        client: Arc<HandyWorkerClient>,
+        languages: Vec<Language>,
+        vocabulary: Vec<VocabularyEntry>,
+    },
     Disabled,
 }
 
@@ -967,13 +1041,14 @@ impl TranscriptionSession {
     /// Force a single decoding language on this session, overriding the engine's
     /// configured languages. A single language makes Whisper skip per-chunk
     /// auto-detection (see `detect_language`) and pins the code on
-    /// Deepgram/OpenAI-compatible requests. No-op for engines without a language
-    /// selection.
+    /// Deepgram/OpenAI-compatible/Handy requests. No-op for engines without a
+    /// language selection.
     pub fn set_language(&mut self, language: Language) {
         match self {
             Self::Whisper { languages, .. }
             | Self::Deepgram { languages, .. }
-            | Self::OpenAICompatible { languages, .. } => *languages = vec![language],
+            | Self::OpenAICompatible { languages, .. }
+            | Self::Handy { languages, .. } => *languages = vec![language],
             _ => {}
         }
     }
@@ -1427,6 +1502,21 @@ impl TranscriptionSession {
                     }
                 }
             }
+
+            Self::Handy {
+                client,
+                languages,
+                vocabulary,
+            } => match client
+                .transcribe(audio, sample_rate, languages, vocabulary)
+                .await
+            {
+                Ok(t) => Ok(t),
+                Err(e) => {
+                    error!("device: {}, handy transcription failed: {:?}", device, e);
+                    Err(e)
+                }
+            },
         };
 
         // Post-processing: apply vocabulary replacements
@@ -1442,6 +1532,7 @@ impl TranscriptionSession {
                     Self::ParakeetMlx { vocabulary, .. } => vocabulary,
                     Self::Deepgram { vocabulary, .. } => vocabulary,
                     Self::OpenAICompatible { vocabulary, .. } => vocabulary,
+                    Self::Handy { vocabulary, .. } => vocabulary,
                     Self::Disabled => return Ok(text),
                 };
                 for entry in vocab {

@@ -4062,6 +4062,17 @@ openaiCompatibleHeaders?: { [key in string]: string } | null;
  */
 openaiCompatibleRawAudio?: boolean;
 /**
+ * Optional path to the Handy executable used by the `handy` transcription engine.
+ * When unset, Screenpipe auto-discovers `handy` from PATH and standard install locations.
+ */
+handyBinaryPath?: string | null;
+/**
+ * Optional path or Handy model ID for the GGUF model used by the `handy` transcription engine.
+ * When unset, Screenpipe reads Handy's `settings_store.json` (`selected_model`) or scans
+ * Handy's local and Hugging Face caches for an installed Parakeet GGUF model.
+ */
+handyModelPath?: string | null;
+/**
  * HTTP server port for the screenpipe API.
  */
 port: number;

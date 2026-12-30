@@ -201,6 +201,10 @@ pub async fn stt(
                 }
             }
         }
+    } else if *audio_transcription_engine == AudioTranscriptionEngine::Handy {
+        Err(anyhow::anyhow!(
+            "Handy transcription requires TranscriptionEngine/TranscriptionSession"
+        ))
     } else if *audio_transcription_engine == AudioTranscriptionEngine::Qwen3Asr
         || *audio_transcription_engine == AudioTranscriptionEngine::Parakeet
     {

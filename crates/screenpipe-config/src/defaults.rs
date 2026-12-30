@@ -503,6 +503,11 @@ mod tests {
             "whisper-large-v3-turbo-quantized",
             DeviceTier::High
         ));
+        for tier in [DeviceTier::Low, DeviceTier::Mid, DeviceTier::High] {
+            for has_avx2 in [true, false] {
+                assert!(!is_engine_unsafe_for_cpu("handy", tier, has_avx2));
+            }
+        }
     }
 
     // The AVX2 rules only apply on x86-64 off-macOS (the arch/OS the fix

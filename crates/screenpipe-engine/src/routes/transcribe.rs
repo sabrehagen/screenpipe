@@ -182,11 +182,13 @@ pub async fn transcribe_handler(
         };
         let deepgram_config = audio_manager.deepgram_config().await;
         let openai_compatible_config = audio_manager.openai_compatible_config().await;
+        let handy_config = audio_manager.handy_config().await;
         let languages = audio_manager.languages().await;
-        match TranscriptionEngine::new(
+        match TranscriptionEngine::new_with_handy(
             engine,
             deepgram_config,
             openai_compatible_config,
+            handy_config,
             languages,
             vec![],
         )

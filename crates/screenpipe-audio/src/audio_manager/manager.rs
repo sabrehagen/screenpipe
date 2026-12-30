@@ -1462,6 +1462,7 @@ impl AudioManager {
         audio_transcription_engine: Arc<AudioTranscriptionEngine>,
         deepgram_config: Option<crate::transcription::deepgram::DeepgramTranscriptionConfig>,
         openai_compatible_config: Option<crate::OpenAICompatibleConfig>,
+        handy_config: Option<crate::HandyTranscriptionConfig>,
         languages: Vec<screenpipe_core::Language>,
         vocabulary: Vec<crate::transcription::VocabularyEntry>,
     ) -> Result<EngineAcquisition<TranscriptionEngine>> {
@@ -1473,10 +1474,11 @@ impl AudioManager {
                 runtime_transcription_config_matches(requested_for_match.as_ref(), &engine.config())
             },
             move || {
-                TranscriptionEngine::new(
+                TranscriptionEngine::new_with_handy(
                     audio_transcription_engine,
                     deepgram_config,
                     openai_compatible_config,
+                    handy_config,
                     languages,
                     vocabulary,
                 )
@@ -1504,6 +1506,7 @@ impl AudioManager {
         let languages = options.languages.clone();
         let deepgram_config = options.deepgram_config.clone();
         let openai_compatible_config = options.openai_compatible_config.clone();
+        let handy_config = options.handy_config.clone();
         let audio_transcription_engine = options.transcription_engine.clone();
         let vocabulary = options.vocabulary.clone();
         let is_batch_mode = options.transcription_mode == TranscriptionMode::Batch;
@@ -1535,6 +1538,7 @@ impl AudioManager {
                 audio_transcription_engine.clone(),
                 deepgram_config.clone(),
                 openai_compatible_config.clone(),
+                handy_config.clone(),
                 languages.clone(),
                 vocabulary.clone(),
             )
@@ -2218,6 +2222,11 @@ impl AudioManager {
         self.options.read().await.openai_compatible_config.clone()
     }
 
+    /// Returns the current Handy transcription config.
+    pub async fn handy_config(&self) -> Option<crate::HandyTranscriptionConfig> {
+        self.options.read().await.handy_config.clone()
+    }
+
     /// Returns the user override for OpenAI-compatible batch duration.
     pub async fn batch_max_duration_secs(&self) -> Option<u64> {
         self.options.read().await.batch_max_duration_secs
@@ -2240,6 +2249,7 @@ impl AudioManager {
         let audio_transcription_engine = options.transcription_engine.clone();
         let deepgram_config = options.deepgram_config.clone();
         let openai_compatible_config = options.openai_compatible_config.clone();
+        let handy_config = options.handy_config.clone();
         let languages = options.languages.clone();
         let vocabulary = options.vocabulary.clone();
         drop(options);
@@ -2276,6 +2286,7 @@ impl AudioManager {
                     audio_transcription_engine.clone(),
                     deepgram_config.clone(),
                     openai_compatible_config.clone(),
+                    handy_config.clone(),
                     languages.clone(),
                     vocabulary.clone(),
                 )
@@ -2312,6 +2323,7 @@ impl AudioManager {
                         audio_transcription_engine.clone(),
                         deepgram_config.clone(),
                         openai_compatible_config.clone(),
+                        handy_config.clone(),
                         languages.clone(),
                         vocabulary.clone(),
                     )
@@ -2327,6 +2339,31 @@ impl AudioManager {
                     Err(e) => {
                         debug!("audiopipe transcription refresh still unavailable: {}", e);
                     }
+                }
+            }
+        }
+
+        if *audio_transcription_engine == AudioTranscriptionEngine::Handy && engine_needs_refresh {
+            match self
+                .get_or_create_transcription_engine(
+                    audio_transcription_engine.clone(),
+                    deepgram_config.clone(),
+                    openai_compatible_config.clone(),
+                    handy_config.clone(),
+                    languages.clone(),
+                    vocabulary.clone(),
+                )
+                .await
+            {
+                Ok(acquisition) => {
+                    if acquisition.created
+                        && acquisition.engine.config() != AudioTranscriptionEngine::Disabled
+                    {
+                        changed = true;
+                    }
+                }
+                Err(e) => {
+                    debug!("handy transcription refresh still unavailable: {}", e);
                 }
             }
         }

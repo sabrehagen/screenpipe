@@ -150,7 +150,7 @@ pub fn max_batch_duration_secs(
         AudioTranscriptionEngine::OpenAICompatible => {
             user_override.filter(|&v| v > 0).unwrap_or(120)
         }
-        AudioTranscriptionEngine::Parakeet => 45,
+        AudioTranscriptionEngine::Parakeet | AudioTranscriptionEngine::Handy => 45,
         _ => 600,
     }
 }

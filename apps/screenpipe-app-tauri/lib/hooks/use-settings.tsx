@@ -396,6 +396,10 @@ export type Settings = SettingsStore & {
 	openaiCompatibleHeaders?: Record<string, string>;
 	/** Send raw WAV audio instead of MP3 to OpenAI-compatible endpoint */
 	openaiCompatibleRawAudio?: boolean;
+	/** Optional path to the Handy executable for the `handy` transcription engine */
+	handyBinaryPath?: string;
+	/** Optional path or Handy model ID for the GGUF model used by the `handy` engine */
+	handyModelPath?: string;
 	/** @deprecated Retained only to read old settings. Cloud media analysis is retired. */
 	cloudMediaAnalysisEnabled?: boolean;
 	/** Filter music-dominant audio before transcription (reduces Spotify/YouTube music noise) */

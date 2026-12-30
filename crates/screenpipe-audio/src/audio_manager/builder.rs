@@ -18,7 +18,8 @@ use crate::{
     meeting_detector::MeetingDetector,
     meeting_streaming::MeetingStreamingConfig,
     transcription::{
-        deepgram::DeepgramTranscriptionConfig, stt::OpenAICompatibleConfig, VocabularyEntry,
+        deepgram::DeepgramTranscriptionConfig, handy::HandyTranscriptionConfig,
+        stt::OpenAICompatibleConfig, VocabularyEntry,
     },
     vad::VadEngineEnum,
 };
@@ -101,6 +102,8 @@ pub struct AudioManagerOptions {
     pub deepgram_config: Option<DeepgramTranscriptionConfig>,
     /// Configuration for OpenAI Compatible transcription engine
     pub openai_compatible_config: Option<OpenAICompatibleConfig>,
+    /// Configuration for Handy `--transcribe-worker` transcription engine
+    pub handy_config: Option<HandyTranscriptionConfig>,
     pub enable_diarization: bool,
     pub audio_chunk_duration: Duration,
     pub health_check_grace_period: u64,
@@ -187,6 +190,7 @@ impl Default for AudioManagerOptions {
                 .map(DeepgramTranscriptionConfig::direct),
             deepgram_api_key,
             openai_compatible_config: None,
+            handy_config: None,
             enable_diarization: true,
             audio_chunk_duration: Duration::from_secs(30),
             health_check_grace_period: 15,
@@ -258,6 +262,12 @@ impl AudioManagerBuilder {
     /// Set OpenAI Compatible transcription configuration
     pub fn openai_compatible_config(mut self, config: Option<OpenAICompatibleConfig>) -> Self {
         self.options.openai_compatible_config = config;
+        self
+    }
+
+    /// Set Handy `--transcribe-worker` transcription configuration
+    pub fn handy_config(mut self, config: Option<HandyTranscriptionConfig>) -> Self {
+        self.options.handy_config = config;
         self
     }
 
