@@ -13,7 +13,8 @@
                     "tesseract-ocr",
                     "libtesseract-dev",
                     "ffmpeg",
-                    "libopenblas0"
+                    "libopenblas0",
+                    "libvulkan1"
                 ]
             },
             "appimage": {

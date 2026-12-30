@@ -71,12 +71,12 @@ pub fn create_whisper_context_parameters_with_gpu<'a>(
 ) -> Result<WhisperContextParameters<'a>> {
     let mut context_param = WhisperContextParameters::default();
 
-    // Explicitly enable GPU acceleration (Vulkan on Windows, Metal on macOS).
+    // Explicitly enable GPU acceleration (Vulkan on Windows/Linux, Metal on macOS).
     // The whisper-rs default only enables GPU when built with the `_gpu` feature,
     // but we always want to try GPU if the runtime supports it.
     context_param.use_gpu(use_gpu);
     if use_gpu {
-        info!("whisper context: GPU backend requested (Metal on macOS, Vulkan on Windows); backend initialization logs determine the active device");
+        info!("whisper context: GPU backend requested (Metal on macOS, Vulkan on Windows/Linux); backend initialization logs determine the active device");
     } else {
         info!("whisper context: GPU unavailable; using CPU fallback");
     }

@@ -3,18 +3,32 @@ name: Release Linux Deb
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - '.claude/**'
-      - '.devcontainer/**'
-      - 'evals/**'
-      - 'infra/**'
-      - '.github/**'
+    paths:
+      - '**'
+      - '!*.md'
+      - '!docs/**'
+      - '!.claude/**'
+      - '!.devcontainer/**'
+      - '!evals/**'
+      - '!infra/**'
+      - '!.github/**'
+      - '.github/workflows/release-linux-deb.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '**'
+      - '!*.md'
+      - '!docs/**'
+      - '!.claude/**'
+      - '!.devcontainer/**'
+      - '!evals/**'
+      - '!infra/**'
+      - '!.github/**'
+      - '.github/workflows/release-linux-deb.yml'
   workflow_dispatch:
 
 concurrency:
-  group: release-linux-deb-${{ github.ref }}
+  group: release-linux-deb-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -55,6 +69,7 @@ jobs:
             cmake \
             ffmpeg \
             g++ \
+            glslc \
             libasound2-dev \
             libavdevice-dev \
             libavfilter-dev \
@@ -77,6 +92,7 @@ jobs:
             libsqlite3-dev \
             libssl-dev \
             libtesseract-dev \
+            libvulkan-dev \
             libwebkit2gtk-4.1-dev \
             libwebrtc-audio-processing-dev \
             libx11-dev \
@@ -108,9 +124,38 @@ jobs:
           GGML_AVX512_VBMI: 'OFF'
           GGML_AVX512_VNNI: 'OFF'
           GGML_NATIVE: 'OFF'
-        run: bunx tauri build --bundles deb --features redact-onnx-cpu
+        run: bunx tauri build --bundles deb --features redact-onnx-cpu,vulkan
+
+      - name: Verify deb Vulkan linkage and dependencies
+        run: |
+          set -euo pipefail
+          DEB=$(ls apps/screenpipe-app-tauri/src-tauri/target/release/bundle/deb/*.deb | head --lines 1)
+          test -f "$DEB"
+          dpkg-deb -I "$DEB"
+          DEPENDS=$(dpkg-deb -f "$DEB" Depends)
+          echo "$DEPENDS" | grep -qw "libvulkan1"
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          dpkg-deb -x "$DEB" "$TMPDIR"
+          BIN="$TMPDIR/usr/bin/screenpipe-app"
+          test -x "$BIN"
+          readelf -d "$BIN" | grep -F "Shared library: [libvulkan.so.1]"
+          ldd "$BIN" | grep -F "libvulkan.so.1"
+          if ldd "$BIN" | grep -F "not found"; then
+            echo "::error::screenpipe-app has unresolved shared library dependencies"
+            exit 1
+          fi
+
+      - name: Upload deb artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenpipe-linux-deb
+          path: apps/screenpipe-app-tauri/src-tauri/target/release/bundle/deb/*.deb
+          retention-days: 7
 
       - name: Publish release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
