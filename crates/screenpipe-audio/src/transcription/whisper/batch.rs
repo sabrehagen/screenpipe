@@ -6,8 +6,48 @@ use super::detect_language;
 use crate::transcription::VocabularyEntry;
 use anyhow::Result;
 use screenpipe_core::Language;
+use tokio::sync::Semaphore;
 use tracing::debug;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperState};
+
+/// Process-wide gate that serializes local Whisper inference across all
+/// sessions (live audio receiver, background reconciliation sweep, live
+/// meeting streams, and HTTP re-transcription routes). Without this, two
+/// concurrent `n_threads=2` Whisper sessions collide and spike CPU >200%.
+static WHISPER_INFERENCE_SEMAPHORE: Semaphore = Semaphore::const_new(1);
+
+/// A single timestamped text segment returned by Whisper.
+/// `start_secs` and `end_secs` are offsets in seconds from the start of the
+/// audio slice passed to Whisper (converted from Whisper's centisecond ticks).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhisperTimedSegment {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanguageStrategy {
+    /// A single explicit language needs neither `pcm_to_mel` nor `lang_detect`
+    /// before `full()` — setting it directly avoids a redundant 30s encoder pass.
+    Forced(&'static str),
+    /// Unconstrained auto-detection: let `whisper_state.full()` run its built-in
+    /// language detection on its single mel spectrogram (`language = None`),
+    /// avoiding a duplicate `pcm_to_mel` computation before `full()`.
+    AutoDetectInFull,
+    /// Multi-language allow-list (>= 2 languages): `whisper.cpp`'s built-in
+    /// auto-detect cannot filter to a candidate subset, so run `pcm_to_mel` +
+    /// `lang_detect` and pick the best allowed language via `detect_language`.
+    DetectRestricted,
+}
+
+fn select_language_strategy(languages: &[Language]) -> LanguageStrategy {
+    match languages {
+        [single] => LanguageStrategy::Forced(single.as_lang_code()),
+        [] => LanguageStrategy::AutoDetectInFull,
+        _ => LanguageStrategy::DetectRestricted,
+    }
+}
 
 /// Minimum RMS energy threshold for audio to be worth transcribing.
 /// Below this, the audio is near-silent and Whisper tends to hallucinate
@@ -50,6 +90,41 @@ fn build_initial_prompt(vocabulary: &[VocabularyEntry], budget: usize) -> String
     prompt
 }
 
+/// Processes audio data using the Whisper model and returns timestamped segments.
+///
+/// Serializes local Whisper inference process-wide via
+/// [`WHISPER_INFERENCE_SEMAPHORE`] so concurrent sessions (e.g. live STT and
+/// background reconciliation) never contend simultaneously on CPU.
+pub async fn process_with_whisper_timed(
+    audio: &[f32],
+    languages: Vec<Language>,
+    whisper_state: &mut WhisperState,
+    vocabulary: &[VocabularyEntry],
+) -> Result<Vec<WhisperTimedSegment>> {
+    if audio.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Pre-check: if audio energy is too low, skip transcription entirely.
+    // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
+    // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
+    let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
+    if rms < MIN_RMS_ENERGY {
+        debug!(
+            "audio RMS {:.6} below threshold {:.6}, skipping whisper",
+            rms, MIN_RMS_ENERGY
+        );
+        return Ok(Vec::new());
+    }
+
+    let _permit = WHISPER_INFERENCE_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("whisper inference semaphore closed: {}", e))?;
+
+    transcribe_sync_timed(audio, languages, whisper_state, vocabulary)
+}
+
 /// Processes audio data using the Whisper model to generate transcriptions.
 ///
 /// # Returns
@@ -60,31 +135,24 @@ pub async fn process_with_whisper(
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
 ) -> Result<String> {
-    // Pre-check: if audio energy is too low, skip transcription entirely.
-    // Whisper hallucinates on silence/near-silence (e.g. "Thank you.", "So, let's go.")
-    // and its internal no_speech_prob is unreliable (reports 0.0 on pure silence).
-    let rms = (audio.iter().map(|s| s * s).sum::<f32>() / audio.len() as f32).sqrt();
-    if rms < MIN_RMS_ENERGY {
-        debug!(
-            "audio RMS {:.6} below threshold {:.6}, skipping whisper",
-            rms, MIN_RMS_ENERGY
-        );
-        return Ok(String::new());
+    let segments = process_with_whisper_timed(audio, languages, whisper_state, vocabulary).await?;
+    let mut transcript = String::new();
+    for segment in segments {
+        transcript.push_str(&segment.text);
     }
-
-    transcribe_sync(audio, languages, whisper_state, vocabulary)
+    Ok(transcript)
 }
 
-/// Sync body of [`process_with_whisper`]. Deliberately NOT async: the
+/// Sync body of [`process_with_whisper_timed`]. Deliberately NOT async: the
 /// thread-priority guard below must never live across an `.await` (the task
 /// could resume on a different tokio worker and the guard would restore the
 /// wrong thread). Keeping the compute in a sync fn makes that impossible.
-fn transcribe_sync(
+fn transcribe_sync_timed(
     audio: &[f32],
     languages: Vec<Language>,
     whisper_state: &mut WhisperState,
     vocabulary: &[VocabularyEntry],
-) -> Result<String> {
+) -> Result<Vec<WhisperTimedSegment>> {
     // Yield to foreground apps for the duration of the mel/lang/inference
     // compute below; restored when the guard drops at function exit.
     let _priority_dip = screenpipe_core::thread_priority::BackgroundWorkDip::new();
@@ -115,10 +183,20 @@ fn transcribe_sync(
     // Log-probability threshold: low-confidence segments are dropped
     params.set_logprob_thold(-2.0);
 
-    whisper_state.pcm_to_mel(&audio, 2)?;
-    let (_, lang_tokens) = whisper_state.lang_detect(0, 2)?;
-    let lang = detect_language(lang_tokens, languages);
-    params.set_language(lang);
+    match select_language_strategy(&languages) {
+        LanguageStrategy::Forced(code) => {
+            params.set_language(Some(code));
+        }
+        LanguageStrategy::AutoDetectInFull => {
+            params.set_language(None);
+        }
+        LanguageStrategy::DetectRestricted => {
+            whisper_state.pcm_to_mel(&audio, 2)?;
+            let (_, lang_tokens) = whisper_state.lang_detect(0, 2)?;
+            let lang = detect_language(lang_tokens, languages);
+            params.set_language(lang);
+        }
+    }
     params.set_debug_mode(false);
     params.set_translate(false);
 
@@ -136,18 +214,24 @@ fn transcribe_sync(
         .map_err(|e| anyhow::anyhow!("failed to run whisper model: {}", e))?;
 
     let num_segments = whisper_state.full_n_segments();
-
-    let mut transcript = String::new();
+    let mut segments = Vec::with_capacity(num_segments.max(0) as usize);
 
     for i in 0..num_segments {
         if let Some(segment) = whisper_state.get_segment(i) {
             if let Ok(text) = segment.to_str() {
-                transcript.push_str(text);
+                // whisper.cpp segment timestamps are in centiseconds (10ms ticks).
+                let start_secs = (segment.start_timestamp().max(0) as f64) / 100.0;
+                let end_secs = (segment.end_timestamp().max(0) as f64) / 100.0;
+                segments.push(WhisperTimedSegment {
+                    start_secs,
+                    end_secs: end_secs.max(start_secs),
+                    text: text.to_string(),
+                });
             }
         }
     }
 
-    Ok(transcript)
+    Ok(segments)
 }
 
 #[cfg(test)]
@@ -189,6 +273,78 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stt_priority_dip_lowers_and_restores_linux() {
+        use screenpipe_core::thread_priority::BackgroundWorkDip;
+
+        std::thread::spawn(|| unsafe {
+            let baseline = libc::sched_getscheduler(0);
+            assert_eq!(baseline, libc::SCHED_OTHER);
+
+            {
+                let _dip = BackgroundWorkDip::new();
+                assert_eq!(libc::sched_getscheduler(0), libc::SCHED_BATCH);
+            }
+            assert_eq!(libc::sched_getscheduler(0), baseline, "restored");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn language_strategy_skips_pre_detection_for_single_and_unconstrained() {
+        assert_eq!(
+            select_language_strategy(&[Language::English]),
+            LanguageStrategy::Forced("en")
+        );
+        assert_eq!(
+            select_language_strategy(&[Language::Portuguese]),
+            LanguageStrategy::Forced("pt")
+        );
+        assert_eq!(
+            select_language_strategy(&[]),
+            LanguageStrategy::AutoDetectInFull
+        );
+        assert_eq!(
+            select_language_strategy(&[Language::Portuguese, Language::Spanish]),
+            LanguageStrategy::DetectRestricted
+        );
+    }
+
+    #[tokio::test]
+    async fn whisper_inference_semaphore_serializes_concurrent_callers() {
+        let permit = WHISPER_INFERENCE_SEMAPHORE
+            .acquire()
+            .await
+            .expect("acquire first permit");
+        assert!(
+            WHISPER_INFERENCE_SEMAPHORE.try_acquire().is_err(),
+            "second local Whisper session must wait while first is active"
+        );
+
+        let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(async move {
+            let _second = WHISPER_INFERENCE_SEMAPHORE
+                .acquire()
+                .await
+                .expect("acquire after release");
+            let _ = acquired_tx.send(());
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            acquired_rx.try_recv().is_err(),
+            "waiter must remain blocked until active permit drops"
+        );
+
+        drop(permit);
+        acquired_rx
+            .await
+            .expect("waiter acquires once active session finishes");
+        waiter.await.expect("waiter task completed");
     }
 
     fn vocab(words: &[&str]) -> Vec<VocabularyEntry> {
