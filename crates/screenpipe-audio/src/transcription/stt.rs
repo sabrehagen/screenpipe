@@ -413,7 +413,7 @@ pub(crate) async fn process_audio_input_with_optional_db(
     // window (6-9x redundant encoder passes per chunk).
     if session.is_whisper() && collected_segments.len() > 1 {
         run_whisper_chunk_with_diarization(
-            &audio_data,
+            audio.data.as_ref(),
             SAMPLE_RATE,
             collected_segments,
             audio.device.clone(),
