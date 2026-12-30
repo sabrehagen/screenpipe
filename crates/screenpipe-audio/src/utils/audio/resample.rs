@@ -46,6 +46,20 @@ fn sinc_params() -> SincInterpolationParameters {
 pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Result<Vec<f32>> {
     debug!("Resampling audio");
     ensure_nonzero_rates(from_sample_rate, to_sample_rate)?;
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    if from_sample_rate == to_sample_rate {
+        return Ok(input.to_vec());
+    }
+    // Pure digital silence (all samples identically zero) maps to exact zeros
+    // under any linear sinc filter; skip constructing the 65k-tap filter bank
+    // and convolving millions of zeros (common on idle loopback/muted inputs).
+    if input.iter().all(|&s| s == 0.0) {
+        let ratio = to_sample_rate as f64 / from_sample_rate as f64;
+        let out_len = (input.len() as f64 * ratio).round() as usize;
+        return Ok(vec![0.0f32; out_len]);
+    }
     let mut resampler = SincFixedIn::<f32>::new(
         to_sample_rate as f64 / from_sample_rate as f64,
         2.0,
@@ -54,9 +68,8 @@ pub fn resample(input: &[f32], from_sample_rate: u32, to_sample_rate: u32) -> Re
         1,
     )?;
 
-    let waves_in = vec![input.to_vec()];
     debug!("Performing resampling");
-    let waves_out = resampler.process(&waves_in, None)?;
+    let waves_out = resampler.process(&[input], None)?;
     debug!("Resampling complete");
     Ok(waves_out.into_iter().next().unwrap())
 }
@@ -314,5 +327,23 @@ mod tests {
         let input = vec![0.25f32; 4800];
         let out = resample(&input, 48_000, 16_000).expect("resample");
         assert!((out.len() as i64 - 1600).abs() <= 128, "got {}", out.len());
+    }
+
+    #[test]
+    fn one_shot_resample_pure_silence_fast_path() {
+        let out = resample(&vec![0.0f32; 48_000], 48_000, 16_000).expect("silent resample");
+        assert_eq!(out.len(), 16_000);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Zero sample rate must still error even for silent input.
+        assert!(resample(&[0.0f32; 480], 0, 16_000).is_err());
+        assert!(resample(&[0.0f32; 480], 48_000, 0).is_err());
+
+        // Empty input and matching sample rate stay lossless.
+        assert!(resample(&[], 48_000, 16_000).expect("empty").is_empty());
+        assert_eq!(
+            resample(&[0.25f32; 160], 16_000, 16_000).expect("same rate"),
+            vec![0.25f32; 160]
+        );
     }
 }

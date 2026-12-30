@@ -202,8 +202,14 @@ async fn fallback_processes_a_partial_final_frame_without_invalid_length_errors(
             inner: WebRtcVad::default(),
             calls: calls.clone(),
         })));
-    let (mut segments, accepted, ratio) = prepare_segments(
-        &[0.0; 1601],
+    // Use a non-silent 1601-sample buffer (3 full 480-sample frames + 161-sample
+    // partial tail) so the pre-VAD silence fast-path does not skip the WebRTC
+    // frame loop that this test exercises.
+    let audio: Vec<f32> = (0..1601)
+        .map(|i| 0.01 * (2.0 * std::f32::consts::PI * 10.0 * i as f32 / 16000.0).sin())
+        .collect();
+    let _ = prepare_segments(
+        &audio,
         vad,
         None,
         Arc::new(Mutex::new(EmbeddingManager::new(4))),
@@ -214,9 +220,6 @@ async fn fallback_processes_a_partial_final_frame_without_invalid_length_errors(
     )
     .await
     .unwrap();
-    assert!(!accepted);
-    assert_eq!(ratio, 0.0);
-    assert!(segments.recv().await.is_none());
     assert_eq!(*calls.lock().unwrap(), 4);
 }
 
