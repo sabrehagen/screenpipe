@@ -44,6 +44,42 @@ pub fn keep_normal_priority() -> bool {
     })
 }
 
+/// Target nice value on Linux when `RLIMIT_NICE` permits restoring the original
+/// nice value on drop.
+#[cfg(target_os = "linux")]
+const LINUX_BACKGROUND_NICE: libc::c_int = 10;
+
+/// Read the calling thread's current nice value on Linux.
+/// `getpriority(2)` can legitimately return `-1`, so `errno` must be cleared
+/// before the call and checked afterward.
+#[cfg(target_os = "linux")]
+fn current_linux_thread_nice() -> Option<libc::c_int> {
+    unsafe {
+        *libc::__errno_location() = 0;
+        let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if nice == -1 && *libc::__errno_location() != 0 {
+            None
+        } else {
+            Some(nice)
+        }
+    }
+}
+
+/// True when `rlim_cur` (`RLIMIT_NICE`) guarantees that lowering nice and later
+/// restoring `previous_nice` on drop will not fail with `EACCES`.
+///
+/// Per Linux `kernel/sched/core.c` (`can_nice`), an unprivileged thread may
+/// decrease its nice value to `target` (in `[-20, 19]`) iff
+/// `RLIMIT_NICE >= 20 - target`.
+#[cfg(target_os = "linux")]
+fn linux_can_restore_nice(previous_nice: libc::c_int, rlim_cur: libc::rlim_t) -> bool {
+    if !(-20..=19).contains(&previous_nice) {
+        return false;
+    }
+    let required = (20 - previous_nice) as libc::rlim_t;
+    rlim_cur >= required
+}
+
 /// Dips the current thread to BELOW_NORMAL priority until dropped.
 ///
 /// Never *raises* a thread: if something already set the thread to
@@ -52,10 +88,21 @@ pub fn keep_normal_priority() -> bool {
 /// (the CLI's BELOW_NORMAL, #4849) the dip stacks one notch below the
 /// process's other threads, which is intended: background compute should be
 /// the first thing to yield there too.
+///
+/// On Linux, `sched_setscheduler(0, SCHED_BATCH, ...)` dips the calling thread
+/// to the batch scheduling policy (unprivileged and safely restorable back to
+/// `SCHED_OTHER` on drop, unlike `SCHED_IDLE` or unprivileged `setpriority`
+/// when `RLIMIT_NICE == 0`). When `RLIMIT_NICE` guarantees restoring the
+/// original nice value will succeed without `EACCES`, the calling thread's nice
+/// value is also dipped to [`LINUX_BACKGROUND_NICE`] and restored on drop.
 #[must_use = "the dip lasts only as long as the guard is alive"]
 pub struct BackgroundWorkDip {
     #[cfg(windows)]
     previous: Option<i32>,
+    #[cfg(target_os = "linux")]
+    previous_policy: Option<libc::c_int>,
+    #[cfg(target_os = "linux")]
+    previous_nice: Option<libc::c_int>,
 }
 
 impl BackgroundWorkDip {
@@ -87,9 +134,67 @@ impl BackgroundWorkDip {
         }
     }
 
-    /// macOS/Linux: schedulers already treat the engine acceptably and have
-    /// their own mechanisms (nice/QoS) — see #4849. No-op guard.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Self {
+        if keep_normal_priority() {
+            return Self {
+                previous_policy: None,
+                previous_nice: None,
+            };
+        }
+
+        // 1. Dip the calling thread from SCHED_OTHER to SCHED_BATCH.
+        //    Linux allows unprivileged threads to switch SCHED_OTHER <-> SCHED_BATCH
+        //    in both directions (pid = 0 targets the calling thread TID), so
+        //    Drop always restores cleanly without leaking lowered priority onto
+        //    a shared tokio worker thread. Threads already at SCHED_BATCH,
+        //    SCHED_IDLE, or real-time policies are left untouched.
+        let previous_policy = unsafe {
+            let current = libc::sched_getscheduler(0);
+            if current == libc::SCHED_OTHER {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 0;
+                if libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) == 0 {
+                    Some(current)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // 2. Also dip the calling thread's nice value (Linux PRIO_PROCESS with
+        //    who = 0 is per-thread) ONLY when RLIMIT_NICE guarantees Drop can
+        //    restore the original nice value without EACCES.
+        let previous_nice = current_linux_thread_nice().and_then(|prev| {
+            if prev >= LINUX_BACKGROUND_NICE {
+                return None;
+            }
+            unsafe {
+                let mut rlim: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NICE, &mut rlim) != 0
+                    || !linux_can_restore_nice(prev, rlim.rlim_cur)
+                {
+                    return None;
+                }
+                if libc::setpriority(libc::PRIO_PROCESS, 0, LINUX_BACKGROUND_NICE) == 0 {
+                    Some(prev)
+                } else {
+                    None
+                }
+            }
+        });
+
+        Self {
+            previous_policy,
+            previous_nice,
+        }
+    }
+
+    /// macOS/other Unix: scheduler QoS already handles background work
+    /// acceptably — see #4849. No-op guard.
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn new() -> Self {
         Self {}
     }
@@ -108,6 +213,24 @@ impl Drop for BackgroundWorkDip {
         if let Some(previous) = self.previous {
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), previous);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BackgroundWorkDip {
+    fn drop(&mut self) {
+        if let Some(previous_nice) = self.previous_nice {
+            unsafe {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, previous_nice);
+            }
+        }
+        if let Some(previous_policy) = self.previous_policy {
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 0;
+                let _ = libc::sched_setscheduler(0, previous_policy, &param);
             }
         }
     }
@@ -160,5 +283,96 @@ mod tests {
             }
             assert_eq!(GetThreadPriority(GetCurrentThread()), original);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_rlimit_nice_restore_gate() {
+        // Default unprivileged Linux (RLIMIT_NICE = 0) must refuse nice dips so
+        // Drop never fails with EACCES and leaks a lowered nice onto the thread.
+        assert!(!linux_can_restore_nice(0, 0));
+        assert!(!linux_can_restore_nice(5, 0));
+        assert!(!linux_can_restore_nice(0, 19));
+        // Exactly enough RLIMIT_NICE to restore previous_nice.
+        assert!(linux_can_restore_nice(0, 20));
+        assert!(linux_can_restore_nice(5, 15));
+        assert!(linux_can_restore_nice(0, libc::RLIM_INFINITY));
+        // Out-of-range nice values fail closed.
+        assert!(!linux_can_restore_nice(-21, libc::RLIM_INFINITY));
+        assert!(!linux_can_restore_nice(20, libc::RLIM_INFINITY));
+    }
+
+    /// Dips a dedicated Linux thread to SCHED_BATCH, verifies Drop restores
+    /// SCHED_OTHER without leaking nice, confirms per-thread isolation, and
+    /// verifies an already-SCHED_BATCH thread is never raised.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dips_and_restores_current_thread_linux() {
+        use std::sync::{Arc, Barrier};
+
+        assert!(!keep_normal_priority());
+
+        let caller_policy = unsafe { libc::sched_getscheduler(0) };
+        let b1 = Arc::new(Barrier::new(2));
+        let b2 = Arc::new(Barrier::new(2));
+        let wb1 = b1.clone();
+        let wb2 = b2.clone();
+
+        let worker = std::thread::spawn(move || {
+            let original_policy = unsafe { libc::sched_getscheduler(0) };
+            assert_eq!(original_policy, libc::SCHED_OTHER);
+            let original_nice = current_linux_thread_nice().expect("getpriority");
+
+            {
+                let _dip = BackgroundWorkDip::new();
+                assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_BATCH);
+
+                // Let main thread verify its own policy was not affected.
+                wb1.wait();
+                wb2.wait();
+
+                // A nested dip must be inert and its drop must not restore early.
+                let nested = BackgroundWorkDip::new();
+                assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_BATCH);
+                drop(nested);
+                assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_BATCH);
+            }
+
+            assert_eq!(
+                unsafe { libc::sched_getscheduler(0) },
+                original_policy,
+                "scheduling policy must be restored on drop"
+            );
+            assert_eq!(
+                current_linux_thread_nice().expect("getpriority after drop"),
+                original_nice,
+                "nice value must not leak after drop"
+            );
+
+            // Already SCHED_BATCH -> guard must not raise it on new or drop.
+            unsafe {
+                let mut param: libc::sched_param = std::mem::zeroed();
+                param.sched_priority = 0;
+                assert_eq!(libc::sched_setscheduler(0, libc::SCHED_BATCH, &param), 0);
+            }
+            {
+                let _dip = BackgroundWorkDip::new();
+                assert_eq!(unsafe { libc::sched_getscheduler(0) }, libc::SCHED_BATCH);
+            }
+            assert_eq!(
+                unsafe { libc::sched_getscheduler(0) },
+                libc::SCHED_BATCH,
+                "guard must not raise an already-batch thread"
+            );
+        });
+
+        b1.wait();
+        assert_eq!(
+            unsafe { libc::sched_getscheduler(0) },
+            caller_policy,
+            "dip must be strictly per-thread"
+        );
+        b2.wait();
+        worker.join().unwrap();
     }
 }
