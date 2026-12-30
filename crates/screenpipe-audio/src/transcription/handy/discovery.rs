@@ -207,7 +207,9 @@ fn well_known_binary_candidates(home_dir: Option<&Path>) -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        candidates.push(PathBuf::from("/Applications/Handy.app/Contents/MacOS/Handy"));
+        candidates.push(PathBuf::from(
+            "/Applications/Handy.app/Contents/MacOS/Handy",
+        ));
         if let Some(home) = home_dir {
             candidates.push(home.join("Applications/Handy.app/Contents/MacOS/Handy"));
         }
@@ -750,13 +752,8 @@ mod tests {
                 .expect("direct file");
         assert_eq!(resolved_direct, direct);
 
-        let missing = resolve_handy_model_in(
-            Some("/definitely/missing/model.gguf"),
-            None,
-            &[],
-            &[],
-            None,
-        );
+        let missing =
+            resolve_handy_model_in(Some("/definitely/missing/model.gguf"), None, &[], &[], None);
         assert!(missing.is_err());
     }
 

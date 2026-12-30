@@ -328,11 +328,11 @@ impl WorkerState {
             let on_gpu = self.worker.as_ref().is_some_and(|w| w.info.on_gpu);
             let deadline = Deadlines::for_device(on_gpu).run(pcm.len(), sample_rate);
 
-            let result = self
-                .worker
-                .as_mut()
-                .expect("worker ensured above")
-                .call(&request, Some(pcm), deadline);
+            let result = self.worker.as_mut().expect("worker ensured above").call(
+                &request,
+                Some(pcm),
+                deadline,
+            );
 
             match result {
                 Ok(Response::Transcript(transcript)) => {
@@ -357,7 +357,9 @@ impl WorkerState {
                             fresh_gpu_retry = true;
                             warn!("handy GPU backend error ({failure}); restarting worker on GPU");
                         } else if !pinned {
-                            warn!("handy GPU worker failed ({failure}); falling back to CPU worker");
+                            warn!(
+                                "handy GPU worker failed ({failure}); falling back to CPU worker"
+                            );
                             self.gpu_unavailable = true;
                         }
                     }
@@ -399,10 +401,7 @@ pub(crate) fn build_run_options(
 }
 
 /// Resolve Screenpipe's language preference against the model's advertised languages.
-pub(crate) fn resolve_run_language(
-    languages: &[Language],
-    caps: &Capabilities,
-) -> Option<String> {
+pub(crate) fn resolve_run_language(languages: &[Language], caps: &Capabilities) -> Option<String> {
     if !languages.is_empty() {
         if caps.languages.is_empty() {
             return Some(languages[0].as_lang_code().to_string());
@@ -610,7 +609,13 @@ impl WorkerProcess {
             .map_err(WorkerFailure::Spawn)?;
 
         let started = Instant::now();
-        match worker.call(&Request::Hello { list_devices: false }, None, HELLO_TIMEOUT)? {
+        match worker.call(
+            &Request::Hello {
+                list_devices: false,
+            },
+            None,
+            HELLO_TIMEOUT,
+        )? {
             Response::Hello { .. } => {}
             other => {
                 return Err(WorkerFailure::Remote(format!(

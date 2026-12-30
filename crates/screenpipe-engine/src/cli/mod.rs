@@ -3183,9 +3183,7 @@ mod tests {
         );
         assert_eq!(
             handy_settings.handy_model_path.as_deref(),
-            Some(
-                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
-            )
+            Some("handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf")
         );
     }
 

@@ -758,13 +758,14 @@ mod tests {
             ..Default::default()
         };
         let c = build(&settings);
-        assert_eq!(c.audio_transcription_engine, AudioTranscriptionEngine::Handy);
+        assert_eq!(
+            c.audio_transcription_engine,
+            AudioTranscriptionEngine::Handy
+        );
         assert_eq!(c.handy_binary_path.as_deref(), Some("/usr/bin/handy"));
         assert_eq!(
             c.handy_model_path.as_deref(),
-            Some(
-                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
-            )
+            Some("handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf")
         );
     }
 

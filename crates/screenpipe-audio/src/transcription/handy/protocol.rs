@@ -202,7 +202,9 @@ pub struct Transcript {
 /// Response messages received from `handy --transcribe-worker`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Response {
-    Hello { devices: Option<Vec<DeviceInfo>> },
+    Hello {
+        devices: Option<Vec<DeviceInfo>>,
+    },
     Loaded(LoadedInfo),
     Transcript(Transcript),
     Ok,
@@ -324,8 +326,9 @@ mod tests {
         };
 
         write_message(&mut buf, &request, Some(&pcm)).expect("write frame");
-        let (decoded, got_pcm): (Request, Vec<f32>) =
-            read_message(&mut buf.as_slice()).expect("read").expect("some");
+        let (decoded, got_pcm): (Request, Vec<f32>) = read_message(&mut buf.as_slice())
+            .expect("read")
+            .expect("some");
 
         assert_eq!(decoded, request);
         assert_eq!(got_pcm, pcm);

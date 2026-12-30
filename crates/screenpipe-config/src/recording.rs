@@ -1428,12 +1428,13 @@ mod tests {
         }"#;
         let settings: RecordingSettings = serde_json::from_str(json).unwrap();
         assert_eq!(settings.audio_transcription_engine, "handy");
-        assert_eq!(settings.handy_binary_path.as_deref(), Some("/usr/bin/handy"));
+        assert_eq!(
+            settings.handy_binary_path.as_deref(),
+            Some("/usr/bin/handy")
+        );
         assert_eq!(
             settings.handy_model_path.as_deref(),
-            Some(
-                "handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf"
-            )
+            Some("handy-computer/parakeet-unified-en-0.6b-gguf/parakeet-unified-en-0.6b-Q8_0.gguf")
         );
     }
 
