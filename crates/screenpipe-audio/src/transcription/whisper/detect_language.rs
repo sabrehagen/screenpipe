@@ -13,6 +13,11 @@ use whisper_rs::get_lang_str;
 /// highest-probability language, restricted to `languages` when the user
 /// constrained the candidate set; an empty set means "auto-detect anything".
 ///
+/// Note: `batch.rs` skips `pcm_to_mel` + `lang_detect` completely when
+/// `languages.len() == 1` (forcing the single language directly) or when
+/// `languages.is_empty()` (letting `whisper_state.full()` auto-detect on its
+/// single mel pass), and invokes this function for multi-language allow-lists.
+///
 /// The previous implementation cast each probability to `i32`, truncating every
 /// value in `[0, 1)` to `0` (english). That is why automatic language detection
 /// "only detected english" for local whisper transcription (issue #3550).

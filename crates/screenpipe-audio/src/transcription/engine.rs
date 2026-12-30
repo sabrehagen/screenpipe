@@ -8,7 +8,7 @@ use crate::transcription::deepgram::batch::{
 };
 use crate::transcription::deepgram::DeepgramTranscriptionConfig;
 use crate::transcription::openai_compatible::batch::transcribe_with_openai_compatible;
-use crate::transcription::whisper::batch::process_with_whisper;
+use crate::transcription::whisper::batch::{process_with_whisper_timed, WhisperTimedSegment};
 use crate::transcription::whisper::model::{
     create_whisper_context_parameters, create_whisper_context_parameters_with_gpu,
     download_whisper_model, get_cached_whisper_model_path,
@@ -964,6 +964,54 @@ pub enum TranscriptionSession {
 }
 
 impl TranscriptionSession {
+    /// Returns true if this session runs local Whisper inference.
+    pub(crate) fn is_whisper(&self) -> bool {
+        matches!(self, Self::Whisper { .. })
+    }
+
+    /// Run local Whisper transcription returning timestamped segments, with the
+    /// same GPU-to-CPU recovery and vocabulary replacement post-processing as
+    /// [`Self::transcribe`]. Returns `Ok(None)` for non-Whisper sessions.
+    pub(crate) async fn transcribe_whisper_timed(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Option<Vec<WhisperTimedSegment>>> {
+        let Self::Whisper {
+            state,
+            context,
+            shared_context,
+            config,
+            languages,
+            vocabulary,
+            gpu_recovery_attempted,
+        } = self
+        else {
+            return Ok(None);
+        };
+
+        let mut segments = run_whisper_timed_with_recovery(
+            audio,
+            state,
+            context,
+            shared_context,
+            config,
+            languages,
+            vocabulary,
+            gpu_recovery_attempted,
+        )
+        .await?;
+
+        for entry in vocabulary.iter() {
+            if let Some(ref replacement) = entry.replacement {
+                for segment in &mut segments {
+                    segment.text = segment.text.replace(&entry.word, replacement);
+                }
+            }
+        }
+
+        Ok(Some(segments))
+    }
+
     /// Force a single decoding language on this session, overriding the engine's
     /// configured languages. A single language makes Whisper skip per-chunk
     /// auto-detection (see `detect_language`) and pins the code on
@@ -1240,155 +1288,18 @@ impl TranscriptionSession {
                 languages,
                 vocabulary,
                 gpu_recovery_attempted,
-            } => {
-                if state.is_none() {
-                    let shared = shared_context
-                        .lock()
-                        .map_err(|e| anyhow!("whisper context lock: {e}"))?;
-                    match &*shared {
-                        WhisperSharedContext::Ready {
-                            context: cpu_context,
-                            gpu_active: false,
-                        } => {
-                            let cpu_state = cpu_context.create_state().map_err(|cpu_error| {
-                                anyhow!("whisper shared CPU state creation failed ({cpu_error})")
-                            })?;
-                            *context = Some(cpu_context.clone());
-                            *state = Some(cpu_state);
-                            *gpu_recovery_attempted = true;
-                        }
-                        WhisperSharedContext::Ready {
-                            gpu_active: true, ..
-                        } => {
-                            return Err(anyhow!(
-                                "whisper session lost its state before CPU recovery"
-                            ));
-                        }
-                        shared => {
-                            return Err(shared.unavailable_error().expect("non-ready state"));
-                        }
-                    }
-                }
-                match process_with_whisper(
-                    audio,
-                    languages.clone(),
-                    state.as_mut().expect("Whisper state installed above"),
-                    vocabulary,
-                )
-                .await
-                {
-                    Ok(text) => Ok(text),
-                    Err(gpu_error) => {
-                        if *gpu_recovery_attempted {
-                            return Err(gpu_error);
-                        }
-                        warn!("whisper inference failed ({gpu_error}); rebuilding the session on CPU and retrying the same audio");
-                        // Drop the failed state/context before allocating a second full model.
-                        state.take();
-                        context.take();
-                        let installed_cpu = {
-                            let mut shared = shared_context
-                                .lock()
-                                .map_err(|e| anyhow!("whisper context lock: {e}"))?;
-                            match &*shared {
-                                WhisperSharedContext::Ready {
-                                    context,
-                                    gpu_active: false,
-                                } => {
-                                    *gpu_recovery_attempted = true;
-                                    Some(context.clone())
-                                }
-                                WhisperSharedContext::Ready {
-                                    gpu_active: true, ..
-                                } => {
-                                    *gpu_recovery_attempted = true;
-                                    *shared = WhisperSharedContext::Recovering {
-                                        gpu_error: gpu_error.to_string(),
-                                    };
-                                    None
-                                }
-                                shared => {
-                                    return Err(shared
-                                        .unavailable_error()
-                                        .expect("non-ready state"))
-                                }
-                            }
-                        };
-                        if let Some(cpu_context) = installed_cpu {
-                            let cpu_state = cpu_context.create_state().map_err(|cpu_error| anyhow!(
-                            "whisper GPU inference failed ({gpu_error}); installed CPU state creation failed ({cpu_error})"
-                        ))?;
-                            *state = Some(cpu_state);
-                            *context = Some(cpu_context);
-                            let recovered = process_with_whisper(audio, languages.clone(), state.as_mut().expect("CPU state installed"), vocabulary).await
-                            .map_err(|cpu_error| anyhow!("whisper GPU inference failed ({gpu_error}); installed CPU inference failed ({cpu_error})"))?;
-                            warn!("whisper CPU inference completed using shared recovery installed by another session");
-                            return Ok(recovered);
-                        }
-                        let model_path = match get_cached_whisper_model_path(config) {
-                            Some(path) => path,
-                            None => {
-                                let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery model is not cached");
-                                *shared_context
-                                    .lock()
-                                    .map_err(|e| anyhow!("whisper context lock: {e}"))? =
-                                    WhisperSharedContext::Unavailable {
-                                        error: error.clone(),
-                                    };
-                                return Err(anyhow!(error));
-                            }
-                        };
-                        let cpu_params = match create_whisper_context_parameters_with_gpu(
-                            config.clone(),
-                            false,
-                        ) {
-                            Ok(params) => params,
-                            Err(cpu_error) => {
-                                let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery configuration failed ({cpu_error})");
-                                *shared_context
-                                    .lock()
-                                    .map_err(|e| anyhow!("whisper context lock: {e}"))? =
-                                    WhisperSharedContext::Unavailable {
-                                        error: error.clone(),
-                                    };
-                                return Err(anyhow!(error));
-                            }
-                        };
-                        let recovered_context =
-                            WhisperContext::new_with_params(&model_path, cpu_params)
-                                .map(Arc::new)
-                                .and_then(|cpu_context| {
-                                    cpu_context.create_state().map(|state| (cpu_context, state))
-                                });
-                        let (cpu_context, cpu_state) = match recovered_context {
-                            Ok(value) => value,
-                            Err(cpu_error) => {
-                                let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery failed ({cpu_error})");
-                                *shared_context
-                                    .lock()
-                                    .map_err(|e| anyhow!("whisper context lock: {e}"))? =
-                                    WhisperSharedContext::Unavailable {
-                                        error: error.clone(),
-                                    };
-                                return Err(anyhow!(error));
-                            }
-                        };
-                        *shared_context
-                            .lock()
-                            .map_err(|e| anyhow!("whisper context lock: {e}"))? =
-                            WhisperSharedContext::Ready {
-                                context: cpu_context.clone(),
-                                gpu_active: false,
-                            };
-                        *state = Some(cpu_state);
-                        *context = Some(cpu_context);
-                        let recovered = process_with_whisper(audio, languages.clone(), state.as_mut().expect("CPU state installed"), vocabulary).await
-                            .map_err(|cpu_error| anyhow!("whisper GPU inference failed ({gpu_error}); CPU inference failed ({cpu_error})"))?;
-                        warn!("whisper CPU inference completed after GPU inference recovery");
-                        Ok(recovered)
-                    }
-                }
-            }
+            } => run_whisper_timed_with_recovery(
+                audio,
+                state,
+                context,
+                shared_context,
+                config,
+                languages,
+                vocabulary,
+                gpu_recovery_attempted,
+            )
+            .await
+            .map(|segments| segments.into_iter().map(|s| s.text).collect()),
 
             Self::OpenAICompatible {
                 endpoint,
@@ -1452,6 +1363,177 @@ impl TranscriptionSession {
                 Ok(text)
             }
             err => err,
+        }
+    }
+}
+
+/// Shared Whisper inference + GPU-to-CPU recovery helper used by both
+/// [`TranscriptionSession::transcribe`] and
+/// [`TranscriptionSession::transcribe_whisper_timed`].
+#[allow(clippy::too_many_arguments)]
+async fn run_whisper_timed_with_recovery(
+    audio: &[f32],
+    state: &mut Option<WhisperState>,
+    context: &mut Option<Arc<WhisperContext>>,
+    shared_context: &Arc<StdMutex<WhisperSharedContext>>,
+    config: &Arc<AudioTranscriptionEngine>,
+    languages: &[Language],
+    vocabulary: &[VocabularyEntry],
+    gpu_recovery_attempted: &mut bool,
+) -> Result<Vec<WhisperTimedSegment>> {
+    if state.is_none() {
+        let shared = shared_context
+            .lock()
+            .map_err(|e| anyhow!("whisper context lock: {e}"))?;
+        match &*shared {
+            WhisperSharedContext::Ready {
+                context: cpu_context,
+                gpu_active: false,
+            } => {
+                let cpu_state = cpu_context.create_state().map_err(|cpu_error| {
+                    anyhow!("whisper shared CPU state creation failed ({cpu_error})")
+                })?;
+                *context = Some(cpu_context.clone());
+                *state = Some(cpu_state);
+                *gpu_recovery_attempted = true;
+            }
+            WhisperSharedContext::Ready {
+                gpu_active: true, ..
+            } => {
+                return Err(anyhow!(
+                    "whisper session lost its state before CPU recovery"
+                ));
+            }
+            shared => {
+                return Err(shared.unavailable_error().expect("non-ready state"));
+            }
+        }
+    }
+    match process_with_whisper_timed(
+        audio,
+        languages.to_vec(),
+        state.as_mut().expect("Whisper state installed above"),
+        vocabulary,
+    )
+    .await
+    {
+        Ok(segments) => Ok(segments),
+        Err(gpu_error) => {
+            if *gpu_recovery_attempted {
+                return Err(gpu_error);
+            }
+            warn!("whisper inference failed ({gpu_error}); rebuilding the session on CPU and retrying the same audio");
+            // Drop the failed state/context before allocating a second full model.
+            state.take();
+            context.take();
+            let installed_cpu = {
+                let mut shared = shared_context
+                    .lock()
+                    .map_err(|e| anyhow!("whisper context lock: {e}"))?;
+                match &*shared {
+                    WhisperSharedContext::Ready {
+                        context,
+                        gpu_active: false,
+                    } => {
+                        *gpu_recovery_attempted = true;
+                        Some(context.clone())
+                    }
+                    WhisperSharedContext::Ready {
+                        gpu_active: true, ..
+                    } => {
+                        *gpu_recovery_attempted = true;
+                        *shared = WhisperSharedContext::Recovering {
+                            gpu_error: gpu_error.to_string(),
+                        };
+                        None
+                    }
+                    shared => return Err(shared.unavailable_error().expect("non-ready state")),
+                }
+            };
+            if let Some(cpu_context) = installed_cpu {
+                let cpu_state = cpu_context.create_state().map_err(|cpu_error| {
+                    anyhow!("whisper GPU inference failed ({gpu_error}); installed CPU state creation failed ({cpu_error})")
+                })?;
+                *state = Some(cpu_state);
+                *context = Some(cpu_context);
+                let recovered = process_with_whisper_timed(
+                    audio,
+                    languages.to_vec(),
+                    state.as_mut().expect("CPU state installed"),
+                    vocabulary,
+                )
+                .await
+                .map_err(|cpu_error| {
+                    anyhow!("whisper GPU inference failed ({gpu_error}); installed CPU inference failed ({cpu_error})")
+                })?;
+                warn!("whisper CPU inference completed using shared recovery installed by another session");
+                return Ok(recovered);
+            }
+            let model_path = match get_cached_whisper_model_path(config) {
+                Some(path) => path,
+                None => {
+                    let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery model is not cached");
+                    *shared_context
+                        .lock()
+                        .map_err(|e| anyhow!("whisper context lock: {e}"))? =
+                        WhisperSharedContext::Unavailable {
+                            error: error.clone(),
+                        };
+                    return Err(anyhow!(error));
+                }
+            };
+            let cpu_params = match create_whisper_context_parameters_with_gpu(config.clone(), false)
+            {
+                Ok(params) => params,
+                Err(cpu_error) => {
+                    let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery configuration failed ({cpu_error})");
+                    *shared_context
+                        .lock()
+                        .map_err(|e| anyhow!("whisper context lock: {e}"))? =
+                        WhisperSharedContext::Unavailable {
+                            error: error.clone(),
+                        };
+                    return Err(anyhow!(error));
+                }
+            };
+            let recovered_context = WhisperContext::new_with_params(&model_path, cpu_params)
+                .map(Arc::new)
+                .and_then(|cpu_context| {
+                    cpu_context.create_state().map(|state| (cpu_context, state))
+                });
+            let (cpu_context, cpu_state) = match recovered_context {
+                Ok(value) => value,
+                Err(cpu_error) => {
+                    let error = format!("whisper GPU inference failed ({gpu_error}); CPU recovery failed ({cpu_error})");
+                    *shared_context
+                        .lock()
+                        .map_err(|e| anyhow!("whisper context lock: {e}"))? =
+                        WhisperSharedContext::Unavailable {
+                            error: error.clone(),
+                        };
+                    return Err(anyhow!(error));
+                }
+            };
+            *shared_context
+                .lock()
+                .map_err(|e| anyhow!("whisper context lock: {e}"))? = WhisperSharedContext::Ready {
+                context: cpu_context.clone(),
+                gpu_active: false,
+            };
+            *state = Some(cpu_state);
+            *context = Some(cpu_context);
+            let recovered = process_with_whisper_timed(
+                audio,
+                languages.to_vec(),
+                state.as_mut().expect("CPU state installed"),
+                vocabulary,
+            )
+            .await
+            .map_err(|cpu_error| {
+                anyhow!("whisper GPU inference failed ({gpu_error}); CPU inference failed ({cpu_error})")
+            })?;
+            warn!("whisper CPU inference completed after GPU inference recovery");
+            Ok(recovered)
         }
     }
 }
